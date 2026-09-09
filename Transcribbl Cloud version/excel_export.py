@@ -36,21 +36,34 @@ def build_workbook(results, output_path, template_path=None):
         if r["row"] is None and r["field"] in header_vals:
             header_vals[r["field"]] = r.get("text", "")
 
-    # Top Section
+    # Top Section: Swapped positions (Headers on Left, Checks on Right)
     for i in range(5):
         row = i + 1
-        ws.cell(row=row, column=1, value=checks[i]).font = norm_font
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
         
-        ws.cell(row=row, column=6, value=headers[i]).font = bold_font
+        # Header Label (Cols 1-2)
+        cell_label = ws.cell(row=row, column=1, value=headers[i])
+        cell_label.font = bold_font
+        cell_label.alignment = Alignment(horizontal='right')
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
         
+        # Header Value (Cols 3-5)
         keys = ["building_name", "completed_by", "date", "building_escort", "co2_meter_number"]
         val = header_vals[keys[i]]
         
-        cell = ws.cell(row=row, column=7, value=val)
-        cell.font = norm_font
-        cell.border = underline
-        ws.merge_cells(start_row=row, start_column=7, end_row=row, end_column=9)
+        # Apply underline to all cells in the merge range so the line spans correctly across C, D, and E
+        for col_idx in range(3, 6):
+            ws.cell(row=row, column=col_idx).border = underline
+            
+        cell_val = ws.cell(row=row, column=3, value=val)
+        cell_val.font = norm_font
+        cell_val.alignment = Alignment(horizontal='left')
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=5)
+        
+        # Checkboxes (Cols 6-9)
+        cell_check = ws.cell(row=row, column=6, value=checks[i])
+        cell_check.font = norm_font
+        cell_check.alignment = Alignment(horizontal='left')
+        ws.merge_cells(start_row=row, start_column=6, end_row=row, end_column=9)
         
     # Table Headers
     ws.cell(row=7, column=1, value="Floor").font = bold_font
