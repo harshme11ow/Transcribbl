@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QGridLayout,
     QLabel,
     QPushButton,
     QProgressBar,
@@ -17,7 +16,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QSplitter,
     QFrame,
-    QCheckBox,
     QFileDialog,
     QMessageBox,
     QDialog,
@@ -26,8 +24,6 @@ from PySide6.QtWidgets import (
 
 from worker import TranscriptionWorker
 
-REVIEW = 0.82
-CHECK = 0.92
 STYLE = """
 QMainWindow{background:#f5f7fb}
 QWidget{font-family:Segoe UI;color:#172033}
@@ -38,6 +34,12 @@ QProgressBar{border:0;border-radius:7px;background:#e8edf5;height:14px}
 QProgressBar::chunk{background:#2563eb;border-radius:7px}
 QTableWidget{background:white;border:1px solid #dfe3ea;border-radius:10px}
 QHeaderView::section{background:#f7f8fa;border:0;border-bottom:1px solid #dfe3ea;padding:8px;font-weight:600}
+
+/* Dialog & Alert Popup High-Contrast Styling */
+QMessageBox, QDialog { background: #172033; }
+QMessageBox QLabel, QDialog QLabel { color: #ffffff; }
+QMessageBox QPushButton, QDialog QPushButton { background: #2563eb; color: #ffffff; border: 0; border-radius: 6px; padding: 6px 12px; font-weight: 600; }
+QDialog QLineEdit { background: #2a3752; color: #ffffff; border: 1px solid #4a5d85; border-radius: 6px; padding: 6px; }
 """
 
 
@@ -85,26 +87,6 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
-class Card(QFrame):
-    def __init__(self, title):
-        super().__init__()
-        self.setObjectName("card")
-        l = QVBoxLayout(self)
-        t = QLabel(title)
-        t.setStyleSheet("color:#667085;font-size:12px")
-        self.v = QLabel("—")
-        self.v.setStyleSheet("font-size:26px;font-weight:700")
-        self.s = QLabel("No data")
-        self.s.setStyleSheet("color:#667085;font-size:11px")
-        l.addWidget(t)
-        l.addWidget(self.v)
-        l.addWidget(self.s)
-
-    def set(self, v, s):
-        self.v.setText(v)
-        self.s.setText(s)
-
-
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -127,8 +109,11 @@ class Window(QMainWindow):
         box = QVBoxLayout()
         title = QLabel("Transcribbl - Servidyne's Environmental Form Transcriber")
         title.setStyleSheet("font-size:25px;font-weight:700")
-        sub = QLabel("Cloud-Based handwriting recognition • fixed-form extraction • confidence review")
+        
+        # Updated Subtitle 
+        sub = QLabel("Cloud-Based handwriting recognition • direct-to-Excel mapping - Developed by Becca Golden and Harshaa Rajarajan" )
         sub.setStyleSheet("color:#667085")
+        
         box.addWidget(title)
         box.addWidget(sub)
         h.addLayout(box)
@@ -177,27 +162,16 @@ class Window(QMainWindow):
         pl.addWidget(self.bar)
         o.addWidget(pc)
 
-        m = QGridLayout()
-        self.over = Card("OVERALL CONFIDENCE")
-        self.high = Card("HIGH CONFIDENCE")
-        self.med = Card("CHECK RECOMMENDED")
-        self.low = Card("MANUAL REVIEW")
-        for i, c in enumerate([self.over, self.high, self.med, self.low]):
-            m.addWidget(c, 0, i)
-        o.addLayout(m)
-
         sp = QSplitter(Qt.Horizontal)
         lc = QFrame()
         lc.setObjectName("card")
         ll = QVBoxLayout(lc)
-        ll.addWidget(QLabel("<b>Recognized Fields</b>"))
-        self.filter = QCheckBox("Show only fields requiring manual review")
-        self.filter.stateChanged.connect(self.refresh)
-        ll.addWidget(self.filter)
+        ll.addWidget(QLabel("<b>Extracted Form Data</b>"))
 
-        self.table = QTableWidget(0, 6)
+        # Updated Table Columns (Removed Confidence/Status)
+        self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels([
-            "Page", "Field", "Row", "Recognized Text", "Confidence", "Status"
+            "Page", "Field", "Row", "Recognized Text"
         ])
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         ll.addWidget(self.table)
@@ -294,22 +268,13 @@ class Window(QMainWindow):
     def done(self, results, review, output):
         self.results = results
         self.output = output
-        cs = [x["confidence"] for x in results]
-        avg = sum(cs) / len(cs) if cs else 0
-        hi = sum(c >= CHECK for c in cs)
-        med = sum(REVIEW <= c < CHECK for c in cs)
-        low = sum(c < REVIEW for c in cs)
-
-        self.over.set(f"{avg:.1%}", "Mean model confidence")
-        self.high.set(str(hi), f"of {len(cs)} fields")
-        self.med.set(str(med), "Worth a quick check")
-        self.low.set(str(low), "Requires intervention")
-
         self.refresh()
         self.run.setEnabled(True)
         self.pick.setEnabled(True)
         self.open.setEnabled(True)
-        self.msg.setText(f"Excel created • {len(review)} items flagged for review")
+        
+        # Updated success message
+        self.msg.setText("Excel document created successfully")
         self.status.setText("Transcription complete")
         self.bar.setValue(100)
         self.pct.setText("100%")
@@ -320,22 +285,16 @@ class Window(QMainWindow):
         QMessageBox.critical(self, "Transcription Error", e)
 
     def refresh(self):
-        rows = [
-            x
-            for x in self.results
-            if not self.filter.isChecked() or x["confidence"] < REVIEW
-        ]
+        # Removed confidence threshold logic
+        rows = self.results
         self.table.setRowCount(len(rows))
+        
         for r, x in enumerate(rows):
-            c = x["confidence"]
-            status = "MANUAL REVIEW" if c < REVIEW else ("CHECK" if c < CHECK else "HIGH")
             vals = [
                 str(x.get("page", "")),
                 x["field"].replace("_", " ").title(),
                 "—" if x.get("row") is None else str(x["row"] + 1),
-                x.get("text") or "—",
-                f"{c:.1%}",
-                status,
+                x.get("text") or "—"
             ]
             for col, v in enumerate(vals):
                 self.table.setItem(r, col, QTableWidgetItem(v))
