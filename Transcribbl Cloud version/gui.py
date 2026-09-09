@@ -1,5 +1,8 @@
 import sys
 from pathlib import Path
+import cv2
+import pymupdf
+import numpy as np
 from PySide6.QtCore import Qt, Signal, QUrl, QSettings, QTimer
 from PySide6.QtGui import QPixmap, QImage, QDesktopServices
 from PySide6.QtWidgets import (
@@ -110,8 +113,7 @@ class Window(QMainWindow):
         title = QLabel("Transcribbl - Servidyne's Environmental Form Transcriber")
         title.setStyleSheet("font-size:25px;font-weight:700")
         
-        # Updated Subtitle 
-        sub = QLabel("Cloud-Based handwriting recognition • direct-to-Excel mapping - Developed by Becca Golden and Harshaa Rajarajan" )
+        sub = QLabel("Cloud-Based handwriting recognition • structured AI extraction • direct-to-Excel mapping")
         sub.setStyleSheet("color:#667085")
         
         box.addWidget(title)
@@ -168,7 +170,6 @@ class Window(QMainWindow):
         ll = QVBoxLayout(lc)
         ll.addWidget(QLabel("<b>Extracted Form Data</b>"))
 
-        # Updated Table Columns (Removed Confidence/Status)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels([
             "Page", "Field", "Row", "Recognized Text"
@@ -219,6 +220,7 @@ class Window(QMainWindow):
         )
         if not p:
             return
+            
         self.path = p
         q = Path(p)
         self.fn.setText(q.name)
@@ -227,6 +229,23 @@ class Window(QMainWindow):
         )
         self.run.setEnabled(True)
         self.status.setText("Ready to transcribe")
+        
+        # Load the preview instantly on selection
+        try:
+            suffix = q.suffix.lower()
+            if suffix == ".pdf":
+                doc = pymupdf.open(p)
+                page = doc[0]
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+                array = np.frombuffer(pix.samples, dtype=np.uint8)
+                rgb = array.reshape(pix.height, pix.width, 3)
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            else:
+                bgr = cv2.imread(p)
+                
+            self.show_preview(bgr)
+        except Exception as e:
+            self.preview.setText("Preview unavailable until transcribed.")
 
     def start(self):
         settings = QSettings("MySoftwareCo", "Transcribbl")
@@ -273,7 +292,6 @@ class Window(QMainWindow):
         self.pick.setEnabled(True)
         self.open.setEnabled(True)
         
-        # Updated success message
         self.msg.setText("Excel document created successfully")
         self.status.setText("Transcription complete")
         self.bar.setValue(100)
@@ -285,7 +303,6 @@ class Window(QMainWindow):
         QMessageBox.critical(self, "Transcription Error", e)
 
     def refresh(self):
-        # Removed confidence threshold logic
         rows = self.results
         self.table.setRowCount(len(rows))
         
