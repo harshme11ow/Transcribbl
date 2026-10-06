@@ -20,7 +20,9 @@ def build_workbook(results, output_path, template_path=None, extracted_data=None
     
     thin = Side(border_style="thin", color="000000")
     border = Border(top=thin, left=thin, right=thin, bottom=thin)
-    gray_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+    
+    # Official Servidyne Header Green (#E2EEDA) and Outside Air Dark Gray
+    green_fill = PatternFill(start_color="E2EEDA", end_color="E2EEDA", fill_type="solid")
     dark_fill = PatternFill(start_color="A6A6A6", end_color="A6A6A6", fill_type="solid") 
 
     # 1. Top Instructions
@@ -69,12 +71,12 @@ def build_workbook(results, output_path, template_path=None, extracted_data=None
     ws.cell(row=9, column=9, value="Notes").font = bold_font
     ws.merge_cells("I9:I11")
     
-    # Style Headers
+    # Style Headers with Servidyne Green
     for row in ws['A9:I11']:
         for cell in row:
             cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
             cell.border = border
-            cell.fill = gray_fill
+            cell.fill = green_fill
             
     # 4. Outside Air Row (Row 12)
     ws.cell(row=12, column=2, value="Outside Air").font = bold_font
@@ -134,8 +136,8 @@ def build_workbook(results, output_path, template_path=None, extracted_data=None
         ws.cell(row=current_row, column=2, value="Why?").font = bold_font
         ws.cell(row=current_row, column=1).border = border
         ws.cell(row=current_row, column=2).border = border
-        ws.cell(row=current_row, column=1).fill = gray_fill
-        ws.cell(row=current_row, column=2).fill = gray_fill
+        ws.cell(row=current_row, column=1).fill = green_fill
+        ws.cell(row=current_row, column=2).fill = green_fill
         current_row += 1
         
         for sk in skipped:
