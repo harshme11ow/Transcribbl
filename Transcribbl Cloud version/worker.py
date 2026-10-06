@@ -105,8 +105,8 @@ class TranscriptionWorker(QThread):
                 all_results,
                 self.output_path,
                 template_path=self.template_path,
+                extracted_data=extracted_data  # <--- Add this line
             )
-
             self.progress.emit(96, "Saving transcription data")
             json_path = self.output_path.with_suffix(".json")
             json_output = {

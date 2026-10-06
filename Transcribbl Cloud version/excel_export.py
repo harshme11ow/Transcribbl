@@ -2,136 +2,156 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
-def build_workbook(results, output_path, template_path=None):
+def build_workbook(results, output_path, template_path=None, extracted_data=None):
+    if extracted_data is None:
+        extracted_data = {}
+        
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Transcribed Form"
 
-    # Set column widths to match the PDF layout
-    cols = [6, 40, 12, 12, 12, 12, 12, 12, 45]
+    # Set exact column widths from Servidyne template
+    cols = [11, 19, 9, 9, 13, 19, 9, 13, 52]
     for i, w in enumerate(cols, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
     bold_font = Font(name='Calibri', size=11, bold=True)
     norm_font = Font(name='Calibri', size=11)
     
-    thin_border = Border(
-        top=Side(style='thin'), left=Side(style='thin'), 
-        right=Side(style='thin'), bottom=Side(style='thin')
-    )
-    underline = Border(bottom=Side(style='thin'))
+    thin = Side(border_style="thin", color="000000")
+    border = Border(top=thin, left=thin, right=thin, bottom=thin)
+    gray_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+    dark_fill = PatternFill(start_color="A6A6A6", end_color="A6A6A6", fill_type="solid") 
 
-    checks = [
-        "☐ Inspect major ventilation systems and take screenshots of BAS. If there are AHUs per floor, inspect a sample of them.",
-        "☐ Find all the energy and water meters. Take a picture and confirm what area they serve.",
-        "☐ Take at least one reading per floor in an occupied tenant space. If vacant, unoccupied, or under construction, note below.",
-        "☐ Take a picture of the devices after each reading and mark the location of each reading on the floor plans.",
-        "☐ Message LEED Project Manager to end TVOC rental with Pine."
-    ]
+    # 1. Top Instructions
+    ws.cell(row=1, column=1, value="Instructions: Copy handwritten IAQ notes to this spreadsheet. Feel free to add in the notes column anything you observed/saw/should know.").font = bold_font
+    ws.cell(row=2, column=1, value="SUS team only: For the Arc Upload spreadsheet, do not include outside air or any floors with no people present.").font = norm_font
     
-    headers = ["Building Name:", "Completed By:", "Date:", "Building Escort:", "CO2 Meter #:"]
+    # 2. Header values
+    completed_by = extracted_data.get("completed_by", "")
+    co2_meter = extracted_data.get("co2_meter_number", "")
+    building_name = extracted_data.get("building_name", "")
+    date = extracted_data.get("date", "")
     
-    header_vals = {h: "" for h in ["building_name", "completed_by", "date", "building_escort", "co2_meter_number"]}
-    for r in results:
-        if r["row"] is None and r["field"] in header_vals:
-            header_vals[r["field"]] = r.get("text", "")
+    ws.cell(row=4, column=1, value=f"Site visit conducted by: {completed_by}").font = norm_font
+    ws.cell(row=5, column=1, value=f"CO2 meter #: {co2_meter}").font = norm_font
+    ws.cell(row=6, column=1, value=f"{building_name}").font = norm_font
+    ws.cell(row=7, column=1, value=f"Testing Date: {date}").font = norm_font
 
-    # Top Section: Swapped positions (Headers on Left, Checks on Right)
-    for i in range(5):
-        row = i + 1
-        
-        # Header Label (Cols 1-2)
-        cell_label = ws.cell(row=row, column=1, value=headers[i])
-        cell_label.font = bold_font
-        cell_label.alignment = Alignment(horizontal='right')
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
-        
-        # Header Value (Cols 3-5)
-        keys = ["building_name", "completed_by", "date", "building_escort", "co2_meter_number"]
-        val = header_vals[keys[i]]
-        
-        # Apply underline to all cells in the merge range so the line spans correctly across C, D, and E
-        for col_idx in range(3, 6):
-            ws.cell(row=row, column=col_idx).border = underline
-            
-        cell_val = ws.cell(row=row, column=3, value=val)
-        cell_val.font = norm_font
-        cell_val.alignment = Alignment(horizontal='left')
-        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=5)
-        
-        # Checkboxes (Cols 6-9)
-        cell_check = ws.cell(row=row, column=6, value=checks[i])
-        cell_check.font = norm_font
-        cell_check.alignment = Alignment(horizontal='left')
-        ws.merge_cells(start_row=row, start_column=6, end_row=row, end_column=9)
-        
-    # Table Headers
-    ws.cell(row=7, column=1, value="Floor").font = bold_font
-    ws.merge_cells("A7:A8")
+    # 3. Table Headers
+    ws.cell(row=9, column=1, value="Floor").font = bold_font
+    ws.merge_cells("A9:A11")
     
-    ws.cell(row=7, column=2, value="Space\n(tenant, suite number + open office,\nprivate office, or reception)").font = bold_font
-    ws.merge_cells("B7:B8")
+    ws.cell(row=9, column=2, value="Suite #/Tenant/Space").font = bold_font
+    ws.merge_cells("B9:B11")
     
-    ws.cell(row=7, column=3, value="IAQ").font = bold_font
-    ws.merge_cells("C7:F7")
+    ws.cell(row=9, column=3, value="Reading ").font = bold_font
+    ws.merge_cells("C9:H9")
     
-    ws.cell(row=7, column=7, value="Data Point 1").font = bold_font
-    ws.merge_cells("G7:H7")
+    ws.cell(row=10, column=3, value="Light\n(fc)").font = bold_font
+    ws.merge_cells("C10:C11")
     
-    ws.cell(row=7, column=9, value="COMMENTS\n(approx. # of people, any smells, damper closed/open, notes about tenant)").font = bold_font
-    ws.merge_cells("I7:I8")
+    ws.cell(row=10, column=4, value="Temp\n(°F)").font = bold_font
+    ws.merge_cells("D10:D11")
     
-    subheaders = ["Light (fc)", "Temp (°F)", "RH (%)", "Time", "CO2 (ppm)", "VOC (µg/m3)"]
-    for i, sh in enumerate(subheaders, 3):
-        ws.cell(row=8, column=i, value=sh).font = bold_font
-        
-    # Apply styling to all header cells
-    for row in ws['A7:I8']:
+    ws.cell(row=10, column=5, value="RH \n(%)").font = bold_font
+    ws.merge_cells("E10:E11")
+    
+    ws.cell(row=10, column=6, value="Time").font = bold_font
+    ws.merge_cells("F10:F11")
+    
+    ws.cell(row=10, column=7, value="CO2 (ppm)").font = bold_font
+    ws.merge_cells("G10:G11")
+    
+    ws.cell(row=10, column=8, value="TVOC (µg/m3) ").font = bold_font
+    ws.merge_cells("H10:H11")
+    
+    ws.cell(row=9, column=9, value="Notes").font = bold_font
+    ws.merge_cells("I9:I11")
+    
+    # Style Headers
+    for row in ws['A9:I11']:
         for cell in row:
-            cell.border = thin_border
             cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
-
-    # Table Data
-    table_rows = {}
-    for r in results:
-        if r["row"] is not None:
-            if r["row"] not in table_rows:
-                table_rows[r["row"]] = {}
-            table_rows[r["row"]][r["field"]] = r.get("text", "")
+            cell.border = border
+            cell.fill = gray_fill
             
-    col_map = {
-        "floor": 1,
-        "space": 2,
-        "light_fc": 3,
-        "temp_f": 4,
-        "rh_pct": 5,
-        "time": 6,
-        "co2_ppm": 7,
-        "voc_ug_m3": 8,
-        "comments": 9
-    }
-
-    current_row = 9
-    sorted_row_indices = sorted(table_rows.keys())
-    
-    for row_idx in sorted_row_indices:
-        row_data = table_rows[row_idx]
+    # 4. Outside Air Row (Row 12)
+    ws.cell(row=12, column=2, value="Outside Air").font = bold_font
+    for c in range(1, 10):
+        cell = ws.cell(row=12, column=c)
+        cell.border = border
+        # Block out Light (1), reading filler (3), and TVOC (8) for Outside Air
+        if c in [1, 3, 8]:
+            cell.fill = dark_fill
         
-        # Skip truly empty rows
-        if not any(str(v).strip() for v in row_data.values()):
-            continue
+    current_row = 13
+    table_data = extracted_data.get("table_data", [])
+    
+    for row_dict in table_data:
+        floor = str(row_dict.get("floor", "")).strip()
+        space = str(row_dict.get("space", "")).strip()
+        
+        is_outside = ("outside" in floor.lower() or "outside" in space.lower())
+        
+        # If it identifies Outside Air, inject it into row 12 instead of making a new row
+        if is_outside:
+            ws.cell(row=12, column=4, value=row_dict.get("temp_f", "")).font = norm_font
+            ws.cell(row=12, column=5, value=row_dict.get("rh_pct", "")).font = norm_font
+            ws.cell(row=12, column=6, value=row_dict.get("time", "")).font = norm_font
+            ws.cell(row=12, column=7, value=row_dict.get("co2_ppm", "")).font = norm_font
+            ws.cell(row=12, column=9, value=row_dict.get("comments", "")).font = norm_font
+        else:
+            if not any(str(v).strip() for v in row_dict.values()):
+                continue 
+                
+            ws.cell(row=current_row, column=1, value=floor).font = norm_font
+            ws.cell(row=current_row, column=2, value=space).font = norm_font
+            ws.cell(row=current_row, column=3, value=row_dict.get("light_fc", "")).font = norm_font
+            ws.cell(row=current_row, column=4, value=row_dict.get("temp_f", "")).font = norm_font
+            ws.cell(row=current_row, column=5, value=row_dict.get("rh_pct", "")).font = norm_font
+            ws.cell(row=current_row, column=6, value=row_dict.get("time", "")).font = norm_font
+            ws.cell(row=current_row, column=7, value=row_dict.get("co2_ppm", "")).font = norm_font
+            ws.cell(row=current_row, column=8, value=row_dict.get("voc_ug_m3", "")).font = norm_font
+            ws.cell(row=current_row, column=9, value=row_dict.get("comments", "")).font = norm_font
             
-        for field, col_idx in col_map.items():
-            cell = ws.cell(row=current_row, column=col_idx, value=row_data.get(field, ""))
-            cell.font = norm_font
-            cell.border = thin_border
+            for c in range(1, 10):
+                cell = ws.cell(row=current_row, column=c)
+                cell.border = border
+                if c in [1, 3, 4, 5, 6, 7, 8]:
+                    cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+                else:
+                    cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
+                    
+            current_row += 1
             
-            # Space and Comments are left aligned for readability; metrics are centered
-            if col_idx in [2, 9]:
-                cell.alignment = Alignment(vertical='center', wrap_text=True, horizontal='left')
-            else:
-                cell.alignment = Alignment(vertical='center', wrap_text=True, horizontal='center')
-            
+    # 5. Add Skipped Floors and Misc Notes at bottom
+    current_row += 2 
+    
+    skipped = extracted_data.get("skipped_floors", [])
+    if skipped:
+        ws.cell(row=current_row, column=1, value="Skipped Floors").font = bold_font
+        ws.cell(row=current_row, column=2, value="Why?").font = bold_font
+        ws.cell(row=current_row, column=1).border = border
+        ws.cell(row=current_row, column=2).border = border
+        ws.cell(row=current_row, column=1).fill = gray_fill
+        ws.cell(row=current_row, column=2).fill = gray_fill
         current_row += 1
+        
+        for sk in skipped:
+            ws.cell(row=current_row, column=1, value=sk.get("floor", "")).font = norm_font
+            ws.cell(row=current_row, column=2, value=sk.get("reason", "")).font = norm_font
+            ws.cell(row=current_row, column=1).border = border
+            ws.cell(row=current_row, column=2).border = border
+            current_row += 1
+            
+    current_row += 1
+    misc = extracted_data.get("misc_notes", "")
+    if misc:
+        ws.cell(row=current_row, column=1, value="Miscellaneous Notes").font = bold_font
+        current_row += 1
+        ws.cell(row=current_row, column=1, value=misc).font = norm_font
+        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=9)
+        ws.cell(row=current_row, column=1).alignment = Alignment(wrap_text=True, vertical='top')
 
     wb.save(output_path)
