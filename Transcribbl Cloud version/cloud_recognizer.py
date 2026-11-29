@@ -1,12 +1,30 @@
 import os
 import json
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from PySide6.QtCore import QSettings
 
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+
+def configured_api_key():
+    settings = QSettings("Transcribbl", "Transcribbl")
+    api_key = settings.value("api_key", "").strip()
+    if api_key:
+        return api_key
+
+    if load_dotenv is not None and not os.getenv("GEMINI_API_KEY"):
+        load_dotenv()
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+class SkippedFloor(BaseModel):
+    floor: str = Field(description="Skipped floor number(s) or identifier(s).")
+    reason: str = Field(description="Reason for skipping those floors, such as vacant or unoccupied.")
 
 
 class TableRow(BaseModel):
@@ -27,18 +45,15 @@ class FormExtraction(BaseModel):
     date: str = Field(description="Date header. Blank string if empty.")
     building_escort: str = Field(description="Building Escort header. Blank string if empty.")
     co2_meter_number: str = Field(description="CO2 Meter Number header. Blank string if empty.")
-    general_notes: str = Field(description="Any floating handwritten margin notes outside the table (e.g. signage observations).")
+    skipped_floors: list[SkippedFloor] = Field(description="Skipped floors and reasons from handwritten margin notes. Empty list if none.")
+    misc_notes: str = Field(description="Other handwritten margin observations. Blank string if none.")
     table_data: list[TableRow] = Field(description="List of table rows.")
 
 
 class CloudFormRecognizer:
     def __init__(self, api_key: str = None):
         if not api_key:
-            settings = QSettings("MySoftwareCo", "Transcribbl")
-            api_key = settings.value("api_key", "")
-
-        if not api_key:
-            api_key = os.getenv("GEMINI_API_KEY", "")
+            api_key = configured_api_key()
 
         if not api_key:
             raise ValueError("API Key not configured. Please enter it in the Settings menu.")
@@ -52,7 +67,10 @@ class CloudFormRecognizer:
             "You are an expert environmental document parser. Analyze this site visit form. "
             "1. Extract header fields (Building Name, Completed By, Date, Building Escort, CO2 Meter #).\n"
             "2. Extract each table row with exact cell values across the columns.\n"
-            "3. Capture any floating handwritten notes or checklist marks in general_notes.\n"
+            "3. Read the handwritten notes at the top and in the margins. "
+            "Put skipped floors and their reasons (e.g. '10, 24 - unoccupied') in skipped_floors. "
+            "Put other observations (e.g. 'Confirmed TVOC meter went to zero outside' or "
+            "'10, 11, 12 - NRC to keep; give up other floors') in misc_notes.\n"
             "Return exact handwritten values faithfully."
         )
 

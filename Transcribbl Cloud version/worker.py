@@ -1,15 +1,25 @@
 from pathlib import Path
 import json
 import traceback
-import cv2
 import pymupdf
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from PySide6.QtCore import QThread, Signal
 
 from cloud_recognizer import CloudFormRecognizer
 from excel_export import build_workbook
+
+
+def render_pdf_page(page):
+    pixmap = page.get_pixmap(
+        matrix=pymupdf.Matrix(2, 2), colorspace=pymupdf.csRGB, alpha=False
+    )
+    return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+
+
+def load_image(path):
+    with Image.open(path) as image:
+        return ImageOps.exif_transpose(image).convert("RGB")
 
 
 class TranscriptionWorker(QThread):
@@ -29,20 +39,9 @@ class TranscriptionWorker(QThread):
     def load_pages(self):
         suffix = self.input_path.suffix.lower()
         if suffix == ".pdf":
-            document = pymupdf.open(self.input_path)
-            pages = []
-            for page in document:
-                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
-                array = np.frombuffer(pixmap.samples, dtype=np.uint8)
-                rgb = array.reshape(pixmap.height, pixmap.width, 3)
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                pages.append(bgr)
-            return pages
-
-        image = cv2.imread(str(self.input_path))
-        if image is None:
-            raise ValueError("Could not open input file.")
-        return [image]
+            with pymupdf.open(self.input_path) as document:
+                return [render_pdf_page(page) for page in document]
+        return [load_image(self.input_path)]
 
     def run(self):
         try:
@@ -52,8 +51,8 @@ class TranscriptionWorker(QThread):
             if not pages:
                 raise ValueError("No pages found in document.")
 
-            first_page_bgr = pages[0]
-            self.preview_ready.emit(first_page_bgr)
+            first_page = pages[0]
+            self.preview_ready.emit(first_page)
             self.pages_ready.emit(pages)
 
             self.progress.emit(15, "Connecting to Vision API")
@@ -61,11 +60,8 @@ class TranscriptionWorker(QThread):
 
             recognizer = CloudFormRecognizer()
 
-            first_page_rgb = cv2.cvtColor(first_page_bgr, cv2.COLOR_BGR2RGB)
-            pil_image = Image.fromarray(first_page_rgb)
-
             self.progress.emit(40, "Extracting data (this may take a few seconds)...")
-            extracted_data = recognizer.process_document(pil_image)
+            extracted_data = recognizer.process_document(first_page)
 
             self.progress.emit(85, "Mapping results to Excel format")
 
@@ -105,6 +101,7 @@ class TranscriptionWorker(QThread):
                 all_results,
                 self.output_path,
                 template_path=self.template_path,
+                extracted_data=extracted_data,
             )
 
             self.progress.emit(96, "Saving transcription data")

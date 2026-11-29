@@ -1,9 +1,6 @@
-opencv-python
-numpy
+PySide6
+google-genai>=1
+pydantic>=2
 pillow
 openpyxl
-torch
-torchvision
-transformers
-accelerate
 PyMuPDF
