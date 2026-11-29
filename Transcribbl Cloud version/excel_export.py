@@ -4,6 +4,13 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 
+OUTSIDE_FIELDS = ("temp_f", "rh_pct", "time", "co2_ppm", "comments")
+
+
+def is_outside(reading):
+    return any("outside" in str(reading.get(field, "")).casefold() for field in ("floor", "space"))
+
+
 def build_workbook(results, output_path, template_path=None, extracted_data=None):
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -93,11 +100,12 @@ def build_workbook(results, output_path, template_path=None, extracted_data=None
         values = [str(row_data.get(field, "")) for field in fields]
         values[0] = values[0].strip()
         values[1] = values[1].strip()
-        if "outside" in values[0].lower() or "outside" in values[1].lower():
-            for column in (4, 5, 6, 7, 9):
-                cell = ws.cell(row=12, column=column)
-                cell.value = values[column - 1]
-                cell.data_type = "s"
+        if is_outside(row_data):
+            if any(str(row_data.get(field, "")).strip() for field in OUTSIDE_FIELDS):
+                for column, field in zip((4, 5, 6, 7, 9), OUTSIDE_FIELDS):
+                    cell = ws.cell(row=12, column=column)
+                    cell.value = str(row_data.get(field, ""))
+                    cell.data_type = "s"
             continue
         if not any(value.strip() for value in values):
             continue

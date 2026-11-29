@@ -21,11 +21,15 @@ The active desktop application lives in `Transcribbl Cloud version/`.
 
 | File | Responsibility |
 | :--- | :--- |
-| `gui.py` | PySide6 desktop entry point. Contains the main window (`Window`), `SettingsDialog`, progress and results controls, the resizable form preview, and the current Qt-drawn window icon. |
-| `worker.py` | `TranscriptionWorker(QThread)` background pipeline: loads PDF/image via `pymupdf` + `PIL`, invokes `CloudFormRecognizer`, formats rows, calls `build_workbook()`, saves `.xlsx` + `.json`, emits Qt signals. |
+| `gui.py` | PySide6 desktop entry point. Contains the main window (`Window`), `SettingsDialog`, progress and results controls, the resizable form preview, and Windows taskbar icon setup. |
+| `worker.py` | `TranscriptionWorker(QThread)` renders each PDF page or EXIF-corrected image and calls `CloudFormRecognizer`. It saves the paired outputs after the complete form succeeds. |
 | `cloud_recognizer.py` | `CloudFormRecognizer` + Pydantic extraction schemas (`FormExtraction`, `TableRow`, `SkippedFloor`) using the official `google-genai` SDK. |
+| `transcription.py` | Combines page extractions, tracks source pages, holds editable fields, reopens versioned and legacy JSON sidecars, and saves the workbook and sidecar together. |
 | `excel_export.py` | `build_workbook()` using `openpyxl` to programmatically construct the exact Servidyne IAQ Excel workbook (colors, merges, instructions, Outside Air row, Skipped Floors, Misc Notes). |
+| `reading_tools.py` | Deterministic validation notices and an optional occupied-floor readings workbook for preparing Arc submissions. |
 | `requirements.txt` | Python dependencies for the cloud desktop application. |
+| `app_icon.ico` | Multi-resolution icon for the window, Windows executable, and installer. |
+| `build.ps1`, `transcribbl.spec`, `installer.iss` | Build the Windows app bundle and compile the per-user installer. |
 
 ---
 
@@ -63,18 +67,21 @@ python gui.py
    - Checks `QSettings("Transcribbl", "Transcribbl")` for `"api_key"`. If empty, schedules `SettingsDialog` after 400 ms so the main window renders first. The developer key fallback is checked when transcription starts.
 2. **File Selection (`Window.select()`):**
    - Accepts `*.pdf`, `*.png`, `*.jpg`, `*.jpeg`, `*.tif`, `*.tiff`.
-   - Clears the previous results and output link from the window. Existing files remain on disk.
-   - Immediately renders the first PDF page or EXIF-corrected image. The PDF preview shows the current page and total page count. The preview scales with its pane and preserves the image aspect ratio.
+   - Accepts a single form or a batch. Replacing the workspace asks about unsaved corrections. Files already written remain on disk.
+   - Immediately renders the first PDF page or EXIF-corrected image. The scrollable preview offers page navigation, Fit page, Fit width, and fixed zoom levels. Selecting a result takes the preview to its source page.
 3. **Background Transcription (`TranscriptionWorker.run()`):**
-   - Checks the key and starts the worker from `Window.start()`. The worker runs off the GUI thread. File selection and transcription controls are disabled while it runs.
-   - Emits `progress(int, str)`, `status(str)`, `preview_ready(PIL.Image)`, `pages_ready(list)`, `completed(results, review_items, output_path)`, and `failed(str)`.
-   - Instantiates `CloudFormRecognizer()` inside `run()` and sends `first_page` (`PIL.Image`) to Gemini.
+   - Checks the key and starts the worker from `Window.start()`. One worker runs at a time. The batch tracks individual file states, continues after a failure, and lets the user select and retry a failed file.
+   - Emits `progress(int, str)`, `status(str)`, `preview_ready(PIL.Image)`, `completed(document, output_path)`, and `failed(str)`.
+   - Instantiates `CloudFormRecognizer()` inside `run()` and sends each PDF page image to Gemini in order. The merged form uses the first nonblank value for each header, preserves conflicting alternatives for validation, keeps readings in source order, and deduplicates repeated skipped-floor and margin notes.
    - Writes two output files next to the input file:
      - `<input_stem>_transcribed.xlsx`
      - `<input_stem>_transcribed.json` (contains `structured_api_data` and `excel_mapped_results`)
-   - Emits completion after both writes. If the JSON write fails, the workbook may already exist on disk.
+   - Adds source-page provenance and validation acknowledgements to the JSON while retaining `structured_api_data` and `excel_mapped_results`. Stage both files and roll back the workbook if the JSON replacement fails. A failed page leaves existing outputs intact.
 4. **Results and errors:**
-   - A successful run displays the extracted fields and enables **Open Excel Output**, which sends the saved workbook to the Windows file association. The worker writes the workbook before displaying results, so table edits stay in the UI.
+   - A successful run displays editable recognized text and enables **Open Excel Output**. **Save Corrections** rebuilds both files from the edited document without contacting Gemini. Unsaved corrections disable the workbook link.
+   - **Open Saved** accepts a new or pre-versioned Transcribbl JSON sidecar, even if the workbook or original form has moved. Link the original form when it cannot be located beside the sidecar.
+   - Validation highlights unreadable or impossible measurements, conflicting page headers, and missing identifying fields. The user can retain intentional values and save that acknowledgement.
+   - **Prepare Arc Readings** exports a separate workbook after the user selects occupied floors. It provides CO₂ and TVOC rows for copying into Arc's official Data Template. Complete missing audit numbers and TVOC end times in the official template.
    - A failed run re-enables file selection and transcription and clears the progress indicator.
    - `PermissionError` produces a user-friendly alert telling the user to close the `.xlsx` file in Microsoft Excel and retry.
    - Other exceptions emit the formatted traceback to `QMessageBox.critical`.
@@ -108,10 +115,10 @@ python gui.py
 - Always use `with pymupdf.open(...)` and `with Image.open(...)` context managers so Windows does not keep file handles locked.
 - Always call `ImageOps.exif_transpose(img).convert("RGB")` when opening image files to handle rotated smartphone photos.
 - In `Window.show_preview(pil_img)`, always call `.copy()` on `QImage(...)` created from `rgb.tobytes("raw", "RGB")` so Python garbage collection cannot free the underlying buffer while Qt renders the pixmap.
-- Keep the original pixmap in `FormPreview` and scale it to the available pane size and device pixel ratio on resize.
+- Keep the original pixmap in `FormPreview`. Size its scrollable canvas according to the selected zoom and the available viewport.
 
 ### 5.5 PyInstaller Path Resolution
-- When adding bundled static assets such as `app_icon.ico`, resolve them through a `resource_path(filename)` helper that checks `sys._MEIPASS` and falls back to `Path(__file__).resolve().parent`. The current window icon is drawn by Qt.
+- Resolve bundled static assets such as `app_icon.ico` through `resource_path(filename)`. It checks `sys._MEIPASS` and falls back to `Path(__file__).resolve().parent`.
 
 ---
 
@@ -164,7 +171,7 @@ Generate the Servidyne IAQ summary layout directly with openpyxl. The reference 
 - **Row 12 (Outside Air Row):**
   - `B12`: `"Outside Air"` (bold)
   - All cells `A12:I12` have thin borders; cols `1, 3, 8` have `#A6A6A6` fill.
-  - **Outside Air Injection Logic:** When iterating `table_data`, if `"outside"` appears (case-insensitive) in either `floor` or `space`, inject `temp_f` (col 4), `rh_pct` (col 5), `time` (col 6), `co2_ppm` (col 7), and `comments` (col 9) directly into Row 12 instead of appending a new data row.
+  - **Outside Air Injection Logic:** When iterating `table_data`, if `"outside"` appears (case-insensitive) in either `floor` or `space`, put `temp_f` (col 4), `rh_pct` (col 5), `time` (col 6), `co2_ppm` (col 7), and `comments` (col 9) in Row 12. A blank Outside Air placeholder leaves prior values intact. If multiple Outside Air readings contain data, the template shows the last one and validation explains that the JSON retains them all.
 - **Rows 13+ (Measurement Data):**
   - Skip rows where all values are blank/whitespace.
   - Center-align cols `1, 3, 4, 5, 6, 7, 8`; left-align cols `2` (`Space`) and `9` (`Notes`); enable `wrap_text=True` and thin borders on all cells.
@@ -180,15 +187,16 @@ Generate the Servidyne IAQ summary layout directly with openpyxl. The reference 
 
 ## 8. Windows Release Packaging
 
-The current checkout contains the source app. The packaging files `make_icon.py`, `app_icon.ico`, `transcribbl.spec`, `installer.iss`, and `build.ps1` are absent. Use the source launch in Section 3 for development and verify the installer only once its build files are present.
+### Build the installer
 
-### Build command once packaging files are available
-
-Run from `Transcribbl Cloud version/` with the build environment active.
+Install Inno Setup 6 on the build machine. Activate a 64-bit Windows Python environment and run these commands from `Transcribbl Cloud version/`.
 
 ```powershell
+python -m pip install -r requirements.txt pyinstaller certifi
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+Use `-InnoCompiler` to supply the full path to `ISCC.exe` if it is installed outside the default locations. Distribute `installer_output\Transcribbl_Setup_v1.0.exe`. Keep the Gemini key separate from the installer and configure it in the app's Settings on each computer.
 
 ### Release requirements
 
@@ -201,13 +209,20 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ## 9. Known Limitations & Troubleshooting Context
 
-1. **Multi-Page PDF Caveat:** `worker.py` renders all pages into `pages` and emits `pages_ready`, but currently only passes `pages[0]` (`first_page`) to `recognizer.process_document()`. If multi-page form support is requested later, loop over `pages` in `worker.py`, merge `table_data`/`skipped_floors`/`misc_notes` across pages, and preserve page numbers in `all_results`.
+1. **Pages and image frames.** PDF pages are transcribed sequentially as one site visit. A multi-frame TIFF is read as a single image using its first frame.
 2. **Gemini API errors.** For `503 UNAVAILABLE`, retry later. For `429 RESOURCE_EXHAUSTED`, check the project's quota, rate limits, and billing configuration.
 3. **Windows Qt import errors.** Use the same interpreter in VS Code that you used to install `requirements.txt`. If `QtCore` reports a DLL load failure, test `python -c "from PySide6.QtCore import qVersion; print(qVersion())"` in the chosen environment. A working installation of `PySide6` in another isolated environment can distinguish an environment problem from an application startup problem.
 
 ---
 
 ## 10. Agent Verification Checklist
+
+Run the regression suite from `Transcribbl Cloud version/` using the project's Python environment.
+
+```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
+python -m unittest discover -s tests -v
+```
 
 Before finishing any code edit in this repository, verify:
 - [ ] The cloud desktop application's imports and direct dependencies exclude `cv2`, `numpy`, `PyQt6`, and `google.generativeai`.
@@ -216,6 +231,7 @@ Before finishing any code edit in this repository, verify:
 - [ ] `gui.py` launches cleanly even when no API key is saved in the registry.
 - [ ] `QDialog` and `QMessageBox` retain explicit high-contrast text/background styles.
 - [ ] For GUI changes, select a PDF and a rotated JPEG and check the previews before transcription. Verify resizing, all four results columns, and that **Open Excel Output** targets the current workbook after success.
+- [ ] For workflow changes, verify multi-page provenance, batch failure and retry, editing and reopening a saved sidecar, and the occupied-floor Arc preparation workbook.
 - [ ] For changes to the worker or export path, run a synthetic form and check the `.xlsx` and `.json` sidecar beside the input. Use a simulated Gemini response for local regression checks and report separately whether a live API call was tested.
 - [ ] `excel_export.py` preserves `#E2EEDA` headers, `#A6A6A6` Outside Air blocks, Row 12 Outside Air injection, and bottom `Skipped Floors` / `Miscellaneous Notes` sections.
 - [ ] For packaging changes, verify that the build collects `google.genai`, `pymupdf`, and `certifi`, bundles `app_icon.ico`, and launches on Windows.

@@ -1,9 +1,11 @@
+import ctypes
 import sys
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
-import pymupdf
-from PySide6.QtCore import QLocale, QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QLocale, QSettings, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -24,14 +26,26 @@ from PySide6.QtWidgets import (
     QDialog,
     QLineEdit,
     QCheckBox,
+    QComboBox,
+    QDialogButtonBox,
+    QInputDialog,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QScrollArea,
     QSizePolicy,
     QStackedLayout,
 )
 
 from cloud_recognizer import configured_api_key
-from worker import TranscriptionWorker, load_image, render_pdf_page
+from reading_tools import arc_floor_options, export_arc_readings, validation_issues
+from transcription import Transcription, load_transcription, save_transcription
+from worker import TranscriptionWorker, load_source_page
 
+APP_USER_MODEL_ID = "Transcribbl.App.1.0"
 OUTPUT_HINT = "Excel and JSON files are saved beside the source form."
+FORM_FILTER = "Form Files (*.pdf *.png *.jpg *.jpeg *.tif *.tiff)"
+FORM_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 MEASUREMENT_LABELS = {
     "co2_meter_number": "CO₂ Meter Number",
     "co2_ppm": "CO₂ (ppm)",
@@ -111,9 +125,35 @@ QDialog QLabel#dialogHint { color: #c4d1e7; }
 QDialog QPushButton#dialogCancel { background: #24334f; border-color: #5c7197; }
 QDialog QPushButton#dialogCancel:hover { background: #2d4063; }
 QDialog QPushButton#dialogCancel:focus { border-color: #a7c5ff; }
-QDialog QLineEdit { background: #2a3752; color: #ffffff; border: 1px solid #667fa9; border-radius: 8px; padding: 8px 10px; }
+QDialog QLineEdit, QDialog QPlainTextEdit, QDialog QListWidget, QMessageBox QTextEdit {
+    background: #2a3752; color: #ffffff; border: 1px solid #667fa9; border-radius: 8px; padding: 8px 10px;
+}
 QDialog QLineEdit:focus, QDialog QCheckBox:focus { border-color: #a7c5ff; }
+QComboBox {
+    background: #ffffff; border: 1px solid #c8d4e4; border-radius: 7px;
+    min-height: 22px; padding: 3px 22px 3px 7px;
+}
+QComboBox:focus { border-color: #2359d1; }
+QComboBox:disabled { background: #edf1f6; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 18px; border: none; }
+QPushButton[compact="true"] { min-height: 18px; padding: 3px 8px; }
+QScrollArea#previewScroll { background: #eef2f8; border: none; }
 """
+
+
+@dataclass
+class FormJob:
+    name: str
+    source: Path | None
+    output: Path
+    document: Transcription | None = None
+    state: str = "Ready"
+    dirty: bool = False
+    error: str = ""
+
+
+def resource_path(filename):
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / filename
 
 
 def document_mark(size, foreground, background):
@@ -154,30 +194,97 @@ class FileNameLabel(QLabel):
         self.setText(self.fontMetrics().elidedText(self.name, Qt.ElideMiddle, event.size().width()))
 
 
-class FormPreview(QLabel):
+class FormPreview(QScrollArea):
     def __init__(self):
         super().__init__()
+        self.setObjectName("previewScroll")
         self.source = QPixmap()
+        self.zoom = 0.0
+        self.canvas = QLabel()
+        self.canvas.setScaledContents(True)
+        self.setWidget(self.canvas)
         self.setAlignment(Qt.AlignCenter)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setAccessibleName("Form preview")
+        self.set_zoom(0.0)
 
     def set_source(self, pixmap):
         self.source = pixmap
-        self.update_pixmap()
+        self.canvas.setPixmap(pixmap)
+        self.update_canvas()
+        self.horizontalScrollBar().setValue(0)
+        self.verticalScrollBar().setValue(0)
+
+    def set_zoom(self, zoom):
+        self.zoom = zoom
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if zoom > 0 else Qt.ScrollBarAlwaysOff)
+        vertical = Qt.ScrollBarAsNeeded if zoom > 0 else Qt.ScrollBarAlwaysOff
+        if zoom < 0:
+            vertical = Qt.ScrollBarAlwaysOn
+        self.setVerticalScrollBarPolicy(vertical)
+        self.update_canvas()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.update_pixmap()
+        self.update_canvas()
 
-    def update_pixmap(self):
+    def update_canvas(self):
         if self.source.isNull():
-            self.clear()
+            self.canvas.setFixedSize(0, 0)
             return
-        scale = self.devicePixelRatioF()
-        pixmap = self.source.scaled(self.size() * scale, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        pixmap.setDevicePixelRatio(scale)
-        self.setPixmap(pixmap)
+        size = self.source.deviceIndependentSize()
+        viewport = self.viewport().size()
+        width_scale = max(1, viewport.width() - 1) / size.width()
+        scale = self.zoom
+        if scale < 0:
+            scale = width_scale
+        elif scale == 0:
+            scale = min(width_scale, max(1, viewport.height() - 1) / size.height())
+        self.canvas.setFixedSize((size * scale).toSize())
+
+
+class ArcExportDialog(QDialog):
+    def __init__(self, document, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Prepare Arc Readings")
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+
+        hint = QLabel("Select floors where people were present. Copy the exported rows into your Arc Data Template.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.floors = QListWidget()
+        self.floors.setAccessibleName("Occupied floors")
+        for key, (floor, count) in arc_floor_options(document).items():
+            item = QListWidgetItem(f"Floor {floor} · {count} {'reading' if count == 1 else 'readings'}")
+            item.setData(Qt.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            self.floors.addItem(item)
+        layout.addWidget(self.floors, 1)
+
+        self.audit = QLineEdit()
+        self.audit.setPlaceholderText("Audit number (optional)")
+        self.audit.setAccessibleName("Audit number")
+        layout.addWidget(self.audit)
+        note = QLabel("Complete missing audit numbers and TVOC end times in the official template.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.save_button = buttons.button(QDialogButtonBox.Save)
+        self.save_button.setText("Export Readings")
+        self.save_button.setEnabled(False)
+        self.floors.itemChanged.connect(lambda: self.save_button.setEnabled(bool(self.occupied_floors())))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def occupied_floors(self):
+        return {
+            item.data(Qt.UserRole)
+            for index in range(self.floors.count())
+            if (item := self.floors.item(index)).checkState() == Qt.Checked
+        }
 
 
 class SettingsDialog(QDialog):
@@ -251,9 +358,15 @@ class Window(QMainWindow):
         self.setMinimumSize(760, 510)
         self.setStyleSheet(STYLE)
 
-        self.path = None
+        self.jobs = []
+        self.pending = deque()
+        self.running_index = None
+        self.batch_count = 0
+        self.page_index = None
+        self.page_count = 0
+        self.fields = []
+        self.issues = []
         self.results = []
-        self.output = None
         self.worker = None
 
         shell = QWidget()
@@ -272,6 +385,7 @@ class Window(QMainWindow):
         body.addLayout(self.build_footer())
         root.addLayout(body, 1)
         self.pick.setFocus()
+        self.update_actions()
 
         settings = QSettings("Transcribbl", "Transcribbl")
         if not settings.value("api_key", ""):
@@ -285,9 +399,10 @@ class Window(QMainWindow):
         layout.setSpacing(12)
 
         mark = document_mark(44, "#ffffff", "#2359d1")
+        app_icon = QIcon(str(resource_path("app_icon.ico")))
+        self.setWindowIcon(QIcon(mark) if app_icon.isNull() else app_icon)
         icon = QLabel()
         icon.setPixmap(mark)
-        self.setWindowIcon(QIcon(mark))
         layout.addWidget(icon)
 
         brand = QVBoxLayout()
@@ -300,6 +415,11 @@ class Window(QMainWindow):
         brand.addWidget(subtitle)
         layout.addLayout(brand)
         layout.addStretch()
+
+        self.open_saved_btn = QPushButton("Open Saved…")
+        self.open_saved_btn.setObjectName("secondary")
+        self.open_saved_btn.clicked.connect(self.open_saved)
+        layout.addWidget(self.open_saved_btn)
 
         self.settings_btn = QPushButton("Settings")
         self.settings_btn.setObjectName("secondary")
@@ -326,10 +446,17 @@ class Window(QMainWindow):
         self.fd = QLabel("PDF, PNG, JPEG or TIFF")
         self.fd.setObjectName("muted")
         file_info.addWidget(self.fn)
+        self.queue = QComboBox()
+        self.queue.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.queue.setMinimumContentsLength(12)
+        self.queue.setAccessibleName("Transcription queue")
+        self.queue.currentIndexChanged.connect(self.show_job)
+        self.queue.hide()
+        file_info.addWidget(self.queue)
         file_info.addWidget(self.fd)
         file_row.addLayout(file_info, 1)
 
-        self.pick = QPushButton("Choose File")
+        self.pick = QPushButton("Choose Files…")
         self.pick.setObjectName("primary")
         self.pick.clicked.connect(self.select)
         self.run = QPushButton("Transcribe Form")
@@ -386,6 +513,15 @@ class Window(QMainWindow):
         self.field_count = QLabel()
         self.field_count.setObjectName("muted")
         results_heading.addWidget(self.field_count)
+        self.tools = QPushButton("Actions")
+        self.tools.setObjectName("secondary")
+        self.tools.setProperty("compact", True)
+        self.tools.setMenu(QMenu(self.tools))
+        self.validate_action = self.tools.menu().addAction("Validate Readings…", self.show_validation)
+        self.arc_action = self.tools.menu().addAction("Prepare Arc Readings…", self.prepare_arc)
+        self.link_action = self.tools.menu().addAction("Link Original Form…", self.link_source)
+        self.error_action = self.tools.menu().addAction("Show File Error…", self.show_file_error)
+        results_heading.addWidget(self.tools)
         results_layout.addLayout(results_heading)
 
         self.table = QTableWidget(0, 4)
@@ -404,6 +540,9 @@ class Window(QMainWindow):
         header.setSectionResizeMode(3, QHeaderView.Stretch)
         for column in (0, 2):
             self.table.horizontalHeaderItem(column).setTextAlignment(Qt.AlignCenter)
+        self.table.itemChanged.connect(self.commit_field_edit)
+        self.table.itemDoubleClicked.connect(self.edit_note)
+        self.table.currentCellChanged.connect(self.follow_field_page)
 
         table_area = QWidget()
         table_stack = QStackedLayout(table_area)
@@ -417,6 +556,10 @@ class Window(QMainWindow):
         table_stack.addWidget(self.results_empty)
         table_stack.setCurrentWidget(self.results_empty)
         results_layout.addWidget(table_area, 1)
+        self.edit_hint = QLabel("Double-click Recognized Text to edit.")
+        self.edit_hint.setObjectName("muted")
+        self.edit_hint.hide()
+        results_layout.addWidget(self.edit_hint)
 
         preview_panel = QFrame()
         preview_panel.setObjectName("card")
@@ -428,15 +571,20 @@ class Window(QMainWindow):
         preview_title.setObjectName("sectionTitle")
         preview_heading.addWidget(preview_title)
         preview_heading.addStretch()
-        self.page_label = QLabel()
-        self.page_label.setObjectName("muted")
-        preview_heading.addWidget(self.page_label)
+        self.zoom = QComboBox()
+        self.zoom.setAccessibleName("Preview zoom")
+        for label, scale in (("Fit page", 0.0), ("Fit width", -1.0), ("100%", 1.0),
+                             ("150%", 1.5), ("200%", 2.0)):
+            self.zoom.addItem(label, scale)
+        self.zoom.setEnabled(False)
+        self.zoom.currentIndexChanged.connect(self.update_zoom)
+        preview_heading.addWidget(self.zoom)
         preview_layout.addLayout(preview_heading)
 
         preview_well = QFrame()
         preview_well.setObjectName("previewWell")
         well_layout = QVBoxLayout(preview_well)
-        well_layout.setContentsMargins(14, 14, 14, 14)
+        well_layout.setContentsMargins(11, 11, 11, 11)
         self.preview_stack = QStackedLayout()
         well_layout.addLayout(self.preview_stack)
         self.preview = FormPreview()
@@ -459,6 +607,28 @@ class Window(QMainWindow):
         self.preview_stack.addWidget(self.preview_placeholder)
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
         preview_layout.addWidget(preview_well, 1)
+        self.page_tools = QWidget()
+        page_navigation = QHBoxLayout(self.page_tools)
+        page_navigation.setContentsMargins(0, 0, 0, 0)
+        page_navigation.addStretch()
+        self.prev_page = QPushButton("‹")
+        self.next_page = QPushButton("›")
+        self.prev_page.setAccessibleName("Previous page")
+        self.next_page.setAccessibleName("Next page")
+        for button, delta in ((self.prev_page, -1), (self.next_page, 1)):
+            button.setObjectName("secondary")
+            button.setProperty("compact", True)
+            button.clicked.connect(lambda checked=False, step=delta: self.change_page(step))
+        self.page_label = QLabel()
+        self.page_label.setObjectName("muted")
+        self.page_label.setAlignment(Qt.AlignCenter)
+        self.page_label.setMinimumWidth(86)
+        page_navigation.addWidget(self.prev_page)
+        page_navigation.addWidget(self.page_label)
+        page_navigation.addWidget(self.next_page)
+        page_navigation.addStretch()
+        self.page_tools.hide()
+        preview_layout.addWidget(self.page_tools)
 
         splitter.addWidget(results_panel)
         splitter.addWidget(preview_panel)
@@ -469,11 +639,16 @@ class Window(QMainWindow):
         footer = QHBoxLayout()
         self.msg = QLabel(OUTPUT_HINT)
         self.msg.setObjectName("outputStatus")
-        footer.addWidget(self.msg)
-        footer.addStretch()
+        self.msg.setWordWrap(True)
+        footer.addWidget(self.msg, 1)
         credit = QLabel("By Harshaa Rajarajan & Becca Golden")
         credit.setObjectName("muted")
         footer.addWidget(credit)
+        self.save_edits = QPushButton("Save Corrections")
+        self.save_edits.setObjectName("secondary")
+        self.save_edits.clicked.connect(self.save_corrections)
+        self.save_edits.hide()
+        footer.addWidget(self.save_edits)
         self.open = QPushButton("Open Excel Output")
         self.open.setObjectName("outputButton")
         self.open.setEnabled(False)
@@ -485,69 +660,250 @@ class Window(QMainWindow):
         dialog = SettingsDialog(self)
         dialog.exec()
 
+    @property
+    def job(self):
+        index = self.queue.currentIndex()
+        return self.jobs[index] if 0 <= index < len(self.jobs) else None
+
+    def confirm_discard(self, jobs):
+        if not any(job.dirty for job in jobs):
+            return True
+        return QMessageBox.question(
+            self, "Discard Unsaved Corrections?",
+            "Save your corrections before switching files or discard the unsaved edits.",
+            QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) == QMessageBox.Discard
+
     def select(self):
-        selected_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Handwritten Form",
-            "",
-            "Form Files (*.pdf *.png *.jpg *.jpeg *.tif *.tiff)",
-        )
-        if not selected_path:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select Handwritten Forms", "", FORM_FILTER)
+        if not paths or not self.confirm_discard(self.jobs):
             return
 
-        self.path = Path(selected_path)
-        self.fn.set_name(self.path.name)
-        file_type = self.path.suffix.lstrip(".").upper()
+        jobs = []
+        seen = set()
+        reserved = set()
+        for selected in paths:
+            source = Path(selected)
+            key = str(source.resolve()).casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            output = source.with_name(f"{source.stem}_transcribed.xlsx")
+            suffix = 1
+            while str(output.resolve()).casefold() in reserved:
+                tag = "" if suffix == 1 else f"_{suffix}"
+                output = source.with_name(f"{source.name}_transcribed{tag}.xlsx")
+                suffix += 1
+            reserved.add(str(output.resolve()).casefold())
+            jobs.append(FormJob(source.name, source, output))
+        self.load_jobs(jobs)
+
+    def open_saved(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Open Saved Transcription", "", "Transcribbl JSON (*.json)"
+        )
+        if not selected:
+            return
+        path = Path(selected)
         try:
-            size = QLocale().formattedDataSize(self.path.stat().st_size, 1, QLocale.DataSizeTraditionalFormat)
-            self.fd.setText(f"{file_type}  ·  {size}")
-        except OSError:
-            self.fd.setText(file_type)
+            document = load_transcription(path)
+            source = self.find_original(path, document.source_name)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "Unable to Open Transcription", str(error))
+            return
+        if self.confirm_discard(self.jobs):
+            name = source.name if source else document.source_name or path.name
+            self.load_jobs([FormJob(name, source, path.with_suffix(".xlsx"), document, "Opened")])
+
+    @staticmethod
+    def find_original(sidecar, source_name):
+        if source_name:
+            candidate = sidecar.parent / source_name
+            return candidate if candidate.suffix.lower() in FORM_SUFFIXES and candidate.is_file() else None
+        prefix = sidecar.stem.removesuffix("_transcribed").casefold()
+        candidates = [entry for entry in sidecar.parent.iterdir()
+                      if entry.suffix.lower() in FORM_SUFFIXES and entry.is_file()
+                      and prefix in (entry.stem.casefold(), entry.name.casefold())]
+        return candidates[0] if len(candidates) == 1 else None
+
+    def load_jobs(self, jobs):
+        self.jobs = jobs
+        with QSignalBlocker(self.queue):
+            self.queue.clear()
+            for job in jobs:
+                self.queue.addItem("")
+            self.queue.setCurrentIndex(0)
+        self.queue.setVisible(len(jobs) > 1)
+        self.fn.setVisible(len(jobs) == 1)
+        self.update_queue()
         self.pick.setObjectName("secondary")
         self.pick.style().unpolish(self.pick)
         self.pick.style().polish(self.pick)
-        self.run.setEnabled(True)
-        self.clear_results("No results yet")
-        self.set_status_tone("neutral")
-        self.progress(0, "Ready to transcribe")
+        self.show_job(0)
 
-        self.preview.set_source(QPixmap())
-        self.preview_stack.setCurrentWidget(self.preview_placeholder)
-        self.page_label.clear()
-        try:
-            if self.path.suffix.lower() == ".pdf":
-                with pymupdf.open(self.path) as document:
-                    image = render_pdf_page(document[0])
-                    self.page_label.setText(f"Page 1 of {document.page_count}")
-            else:
-                image = load_image(self.path)
-            self.show_preview(image)
-        except Exception:
-            self.preview_empty.setText("Preview unavailable for this file")
+    def update_queue(self):
+        for index, job in enumerate(self.jobs):
+            marker = " · Unsaved edits" if job.dirty else ""
+            self.queue.setItemText(index, f"{job.state} · {job.name}{marker}")
+
+    def show_job(self, index):
+        if not 0 <= index < len(self.jobs):
+            return
+        job = self.jobs[index]
+        self.fn.set_name(job.name)
+        self.fd.setText("Saved transcription")
+        if job.source:
+            file_type = job.source.suffix.lstrip(".").upper()
+            try:
+                size = QLocale().formattedDataSize(job.source.stat().st_size, 1, QLocale.DataSizeTraditionalFormat)
+                self.fd.setText(f"{file_type} · {size}")
+            except OSError:
+                self.fd.setText(file_type)
+        self.reset_preview()
+        if job.source:
+            self.show_page(0)
+        self.refresh()
+        self.show_job_status()
+        self.update_actions()
 
     def start(self):
+        current = self.job
+        if current is None or self.running_index is not None:
+            return
+        if current.state == "Failed" or len(self.jobs) == 1:
+            indexes = [self.queue.currentIndex()] if current.source else []
+        else:
+            indexes = [index for index, job in enumerate(self.jobs) if job.state == "Ready"]
+        if not indexes or not self.confirm_discard([self.jobs[index] for index in indexes]):
+            return
         if not configured_api_key():
             QMessageBox.warning(
-                self,
-                "API Key Missing",
-                "Please configure your Google Gemini API Key in Settings before transcribing.",
+                self, "API Key Missing",
+                "Configure your Google Gemini API key in Settings before transcribing.",
             )
             self.open_settings()
             return
 
-        output = self.path.with_name(f"{self.path.stem}_transcribed.xlsx")
-        self.clear_results("Transcribing form…")
+        self.pending = deque(indexes)
+        self.batch_count = len(indexes)
+        self.start_next()
+
+    def start_next(self):
+        index = self.pending.popleft()
+        self.running_index = index
+        job = self.jobs[index]
+        job.state = "Working"
+        job.error = ""
+        self.queue.setCurrentIndex(index)
+        self.update_queue()
+        self.refresh()
         self.set_status_tone("active")
         self.progress(0, "Starting transcription")
-        self.run.setEnabled(False)
-        self.pick.setEnabled(False)
-        self.worker = TranscriptionWorker(self.path, output)
+        self.update_actions()
+        self.worker = TranscriptionWorker(job.source, job.output)
         self.worker.progress.connect(self.progress)
-        self.worker.status.connect(self.status.setText)
-        self.worker.preview_ready.connect(self.show_preview)
+        self.worker.status.connect(self.worker_status)
         self.worker.completed.connect(self.done)
         self.worker.failed.connect(self.fail)
+        self.worker.finished.connect(self.finish_job)
         self.worker.start()
+
+    def worker_status(self, message):
+        if self.batch_count > 1:
+            ordinal = self.batch_count - len(self.pending)
+            message = f"File {ordinal} of {self.batch_count} · {message}"
+        self.status.setText(message)
+
+    def done(self, document, output):
+        job = self.jobs[self.running_index]
+        job.document = document
+        job.output = Path(output)
+        job.state = "Complete"
+        job.dirty = False
+
+    def fail(self, error):
+        job = self.jobs[self.running_index]
+        job.state = "Failed"
+        job.error = error
+
+    def finish_job(self):
+        index = self.running_index
+        job = self.jobs[index]
+        worker = self.worker
+        self.worker = None
+        self.running_index = None
+        worker.deleteLater()
+        if job.state == "Working":
+            job.state = "Failed"
+            job.error = "The transcription ended before it produced a result."
+
+        self.update_queue()
+        if self.pending:
+            self.start_next()
+            return
+        was_batch = self.batch_count > 1
+        self.batch_count = 0
+        self.refresh()
+        self.show_job_status()
+        self.update_actions()
+        if was_batch:
+            complete = sum(task.state == "Complete" for task in self.jobs)
+            failed = sum(task.state == "Failed" for task in self.jobs)
+            self.set_status_tone("error" if failed else "success")
+            self.progress(100, f"Batch finished · {complete} complete · {failed} failed")
+        elif len(self.jobs) == 1 and job.error:
+            self.show_file_error()
+
+    def update_actions(self):
+        job = self.job
+        busy = self.running_index is not None
+        has_document = bool(job and job.document)
+        has_workbook = bool(has_document and job.output.is_file())
+        self.pick.setEnabled(not busy)
+        self.open_saved_btn.setEnabled(not busy)
+        self.queue.setEnabled(not busy)
+        retry = job and job.state == "Failed"
+        if retry:
+            self.run.setText("Retry File")
+        elif len(self.jobs) > 1:
+            self.run.setText("Transcribe Batch")
+        else:
+            self.run.setText("Transcribe Form")
+        ready = any(item.state == "Ready" for item in self.jobs)
+        self.run.setEnabled(not busy and bool(job and job.source)
+                            and (retry or len(self.jobs) == 1 or ready))
+        self.save_edits.setVisible(has_document and not busy)
+        self.save_edits.setEnabled(has_document and not busy and (job.dirty or not has_workbook))
+        self.open.setEnabled(has_workbook and not busy and not job.dirty)
+        self.validate_action.setEnabled(has_document and not busy)
+        self.arc_action.setEnabled(has_document and not busy and bool(arc_floor_options(job.document)))
+        self.link_action.setEnabled(has_document and not busy)
+        self.error_action.setEnabled(not busy and bool(job and job.error))
+        self.tools.setEnabled(not busy and (has_document or bool(job and job.error)))
+
+    def show_job_status(self):
+        job = self.job
+        if job.state == "Failed":
+            self.set_status_tone("error")
+            self.progress(0, "Transcription failed")
+        elif job.document:
+            self.set_status_tone("success")
+            self.progress(100, "Saved transcription opened" if job.state == "Opened" else "Transcription complete")
+        elif job.state != "Working":
+            self.set_status_tone("neutral")
+            self.progress(0, "Ready to transcribe")
+        self.update_output_status()
+
+    def update_output_status(self):
+        job = self.job
+        if job and job.dirty:
+            self.msg.setText("Save corrections to update the workbook and JSON.")
+        elif job and job.document and job.output.is_file():
+            self.msg.setText("Excel workbook and JSON are available.")
+        elif job and job.document:
+            self.msg.setText("Save corrections to create the Excel workbook.")
+        else:
+            self.msg.setText(OUTPUT_HINT)
 
     def set_status_tone(self, tone):
         self.status.setProperty("tone", tone)
@@ -560,7 +916,53 @@ class Window(QMainWindow):
     def progress(self, value, message):
         self.bar.setValue(value)
         self.pct.setText(f"{value}%")
-        self.status.setText(message)
+        self.worker_status(message)
+
+    def reset_preview(self):
+        self.page_index = None
+        self.page_count = 0
+        self.preview.set_source(QPixmap())
+        self.preview_stack.setCurrentWidget(self.preview_placeholder)
+        self.zoom.setEnabled(False)
+        self.page_tools.hide()
+        self.preview_empty.setText("Link the original form to view its pages.")
+
+    def show_page(self, index):
+        job = self.job
+        if not job or not job.source or index < 0:
+            return
+        if index == self.page_index and self.preview_stack.currentWidget() == self.preview:
+            return
+        if self.page_count and index >= self.page_count:
+            return
+        try:
+            image, count = load_source_page(job.source, index)
+        except Exception:
+            self.preview.set_source(QPixmap())
+            self.preview_stack.setCurrentWidget(self.preview_placeholder)
+            self.preview_empty.setText("Preview unavailable for this page.")
+            self.zoom.setEnabled(False)
+            if self.page_count:
+                self.update_page_navigation(index, self.page_count)
+            return
+        self.show_preview(image)
+        self.page_tools.setVisible(job.source.suffix.lower() == ".pdf")
+        self.update_page_navigation(index, count)
+        self.zoom.setEnabled(True)
+
+    def update_page_navigation(self, index, count):
+        self.page_index = index
+        self.page_count = count
+        self.page_label.setText(f"Page {index + 1} of {count}")
+        self.prev_page.setEnabled(index > 0)
+        self.next_page.setEnabled(index + 1 < count)
+
+    def change_page(self, delta):
+        if self.page_index is not None:
+            self.show_page(self.page_index + delta)
+
+    def update_zoom(self):
+        self.preview.set_zoom(self.zoom.currentData())
 
     def show_preview(self, pil_img):
         rgb = pil_img.convert("RGB")
@@ -571,65 +973,219 @@ class Window(QMainWindow):
         self.preview_stack.setCurrentWidget(self.preview)
         self.preview.set_source(QPixmap.fromImage(image))
 
-    def clear_results(self, empty_message):
-        self.results = []
-        self.output = None
-        self.table.setRowCount(0)
-        self.field_count.clear()
-        self.results_empty.setText(empty_message)
-        self.results_empty.show()
-        self.msg.setText(OUTPUT_HINT)
-        self.open.setEnabled(False)
+    def follow_field_page(self, row, column, old_row, old_column):
+        if 0 <= row < len(self.fields):
+            self.show_page(self.fields[row][0] - 1)
 
-    def done(self, results, review, output):
-        self.results = results
-        self.output = output
-        self.refresh()
-        self.run.setEnabled(True)
-        self.pick.setEnabled(True)
-        self.open.setEnabled(True)
-
-        self.msg.setText("Excel workbook and JSON saved beside the source form.")
-        self.set_status_tone("success")
-        self.progress(100, "Transcription complete")
-
-    def fail(self, error):
-        self.run.setEnabled(True)
-        self.pick.setEnabled(True)
-        self.results_empty.setText("No results yet")
-        self.set_status_tone("error")
-        self.progress(0, "Transcription failed")
-        QMessageBox.critical(self, "Transcription Error", error)
+    def link_source(self):
+        job = self.job
+        selected, _ = QFileDialog.getOpenFileName(self, "Link Original Form", "", FORM_FILTER)
+        if not selected:
+            return
+        source = Path(selected)
+        try:
+            _, page_count = load_source_page(source)
+        except Exception as error:
+            QMessageBox.warning(self, "Unable to Link Original Form", str(error))
+            return
+        expected = job.document.page_count
+        if page_count != expected and QMessageBox.question(
+            self, "Different Page Count",
+            f"The saved transcription references {expected} pages. This file has {page_count}. Link it anyway?",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Yes:
+            return
+        job.source = source
+        job.name = source.name
+        job.document.source_name = source.name
+        job.dirty = True
+        self.update_queue()
+        self.show_job(self.queue.currentIndex())
 
     def refresh(self):
-        rows = self.results
-        self.table.setRowCount(len(rows))
-        self.field_count.setText(f"{len(rows)} {'field' if len(rows) == 1 else 'fields'}")
-        self.results_empty.setText("No fields found")
-        self.results_empty.setVisible(not rows)
+        job = self.job
+        busy = self.running_index is not None
+        document = job.document if job and not busy else None
+        self.results = document.mapped_results() if document else []
+        self.fields = list(document.editable_fields()) if document else []
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(len(self.fields))
+            for row, (page, reference) in enumerate(self.fields):
+                section, index, field = reference
+                container = document.field_container(section, index)
+                label = MEASUREMENT_LABELS.get(field, field.replace("_", " ").title())
+                if section == "skipped_floors":
+                    label = "Skipped Floor" if field == "floor" else "Skipped Reason"
+                values = (str(page), label, "—" if index is None else str(index + 1), container[field])
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column != 3 or field in ("misc_notes", "comments"):
+                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    if column in (0, 2):
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if column in (1, 3):
+                        item.setToolTip(value)
+                    self.table.setItem(row, column, item)
+        self.field_count.setText(f"{len(self.fields)} fields" if document else "")
+        self.results_empty.setText("Transcribing form…" if busy else "No results yet")
+        self.results_empty.setVisible(not self.fields)
+        self.edit_hint.setVisible(bool(document))
+        self.update_validation()
 
-        for row, result in enumerate(rows):
-            field = result["field"]
-            values = [
-                str(result.get("page", "")),
-                MEASUREMENT_LABELS.get(field, field.replace("_", " ").title()),
-                "—" if result.get("row") is None else str(result["row"] + 1),
-                result.get("text") or "—",
-            ]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column in (0, 2):
-                    item.setTextAlignment(Qt.AlignCenter)
-                if column in (1, 3):
-                    item.setToolTip(value)
-                self.table.setItem(row, column, item)
+    def edit_note(self, item):
+        if item.column() != 3:
+            return
+        _, (_, _, field) = self.fields[item.row()]
+        if field in ("misc_notes", "comments"):
+            value, accepted = QInputDialog.getMultiLineText(
+                self, "Edit Notes", self.table.item(item.row(), 1).text(), item.text()
+            )
+            if accepted:
+                item.setText(value)
+
+    def commit_field_edit(self, item):
+        if item.column() != 3 or not self.job or not self.job.document or self.running_index is not None:
+            return
+        _, (section, index, field) = self.fields[item.row()]
+        document = self.job.document
+        container = document.field_container(section, index)
+        if container[field] != item.text():
+            container[field] = item.text()
+            self.job.dirty = True
+            document.acknowledged = []
+            self.results = document.mapped_results()
+            self.update_validation()
+            self.update_queue()
+            self.update_output_status()
+            self.update_actions()
+
+    def update_validation(self):
+        job = self.job
+        document = job.document if job and self.running_index is None else None
+        self.issues = validation_issues(document) if document else []
+        by_field = dict(self.issues)
+        with QSignalBlocker(self.table):
+            for row, (_, reference) in enumerate(self.fields):
+                item = self.table.item(row, 3)
+                issue = by_field.get(reference)
+                item.setBackground(QBrush(QColor("#fff1d6")) if issue else QBrush())
+                item.setToolTip(f"{item.text()}\n\n{issue}".lstrip() if issue else item.text())
+        total = len(self.issues)
+        self.validate_action.setText(f"Validate Readings ({total})…" if total else "Validate Readings…")
+
+    def validation_dialog(self, confirmation=None):
+        box = QMessageBox(self)
+        box.setWindowTitle("Reading Validation")
+        box.setTextFormat(Qt.PlainText)
+        summary = "\n".join(message for _, message in self.issues[:6])
+        if len(self.issues) > 6:
+            summary += f"\n\n{len(self.issues) - 6} more notices are listed under Details."
+            box.setDetailedText("\n".join(message for _, message in self.issues))
+        box.setText(summary)
+        box.setIcon(QMessageBox.Warning)
+        box.setStandardButtons(QMessageBox.Cancel if confirmation else QMessageBox.Close)
+        proceed = box.addButton(confirmation, QMessageBox.AcceptRole) if confirmation else None
+        if confirmation:
+            box.setDefaultButton(QMessageBox.Cancel)
+        box.exec()
+        return proceed is not None and box.clickedButton() == proceed
+
+    def show_validation(self):
+        if not self.issues:
+            QMessageBox.information(self, "Reading Validation", "No measurement or missing-field issues found.")
+        else:
+            notices = [message for _, message in self.issues]
+            if notices == self.job.document.acknowledged:
+                self.validation_dialog()
+            elif self.validation_dialog("Keep Values"):
+                self.job.document.acknowledged = notices
+                self.job.dirty = True
+                self.update_queue()
+                self.update_output_status()
+                self.update_actions()
+
+    def save_corrections(self):
+        job = self.job
+        if not job or not job.document:
+            return
+        document = job.document
+        issues = [message for _, message in self.issues]
+        previous_acknowledgement = document.acknowledged
+        if issues and issues != previous_acknowledgement:
+            if not self.validation_dialog("Save Anyway"):
+                return
+            document.acknowledged = issues
+        try:
+            save_transcription(document, job.output)
+        except PermissionError:
+            document.acknowledged = previous_acknowledgement
+            QMessageBox.warning(self, "Unable to Save Corrections",
+                                "Close the workbook and JSON file in other apps and check that this folder allows writing.")
+            return
+        except (OSError, ValueError) as error:
+            document.acknowledged = previous_acknowledgement
+            QMessageBox.warning(self, "Unable to Save Corrections", str(error))
+            return
+        job.dirty = False
+        self.update_queue()
+        self.update_output_status()
+        self.update_actions()
+
+    def prepare_arc(self):
+        job = self.job
+        if any(reference == ("header", None, "date") for reference, _ in self.issues):
+            notices = [message for _, message in self.issues]
+            if job.document.acknowledged != notices and not self.validation_dialog("Use Saved Date"):
+                return
+        dialog = ArcExportDialog(job.document, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        proposed = job.output.with_name(f"{job.output.stem.removesuffix('_transcribed')}_arc_readings.xlsx")
+        name, _ = QFileDialog.getSaveFileName(self, "Save Arc Readings", str(proposed), "Excel Workbook (*.xlsx)")
+        if not name:
+            return
+        target = Path(name)
+        if target.suffix.lower() != ".xlsx":
+            target = Path(f"{target}.xlsx")
+        if any(str(other.output.resolve()).casefold() == str(target.resolve()).casefold() for other in self.jobs):
+            QMessageBox.warning(self, "Choose a Different File", "Save Arc readings in a separate workbook.")
+            return
+        try:
+            export_arc_readings(job.document, dialog.occupied_floors(), dialog.audit.text().strip(), target)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Unable to Save Arc Readings", str(error))
+            return
+        self.msg.setText("Arc workbook saved. Servidyne corrections are still unsaved." if job.dirty
+                         else "Arc readings workbook saved.")
+
+    def show_file_error(self):
+        if self.job and self.job.error:
+            message, _, details = self.job.error.partition("\n\nFull traceback:\n")
+            box = QMessageBox(self)
+            box.setWindowTitle("Transcription Error")
+            box.setIcon(QMessageBox.Critical)
+            box.setTextFormat(Qt.PlainText)
+            box.setText(message)
+            if details:
+                box.setDetailedText(details)
+            box.exec()
 
     def open_excel(self):
-        if self.output:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.output))
+        if self.job and self.open.isEnabled():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.job.output)))
 
+    def closeEvent(self, event):
+        if self.running_index is not None:
+            QMessageBox.information(self, "Transcription in Progress", "Wait for the current queue to finish before closing.")
+            event.ignore()
+        elif self.confirm_discard(self.jobs):
+            event.accept()
+        else:
+            event.ignore()
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     x = Window()

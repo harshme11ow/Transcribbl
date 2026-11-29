@@ -1,13 +1,12 @@
 from pathlib import Path
-import json
 import traceback
+
 import pymupdf
 from PIL import Image, ImageOps
-
 from PySide6.QtCore import QThread, Signal
 
 from cloud_recognizer import CloudFormRecognizer
-from excel_export import build_workbook
+from transcription import combine_pages, save_transcription
 
 
 def render_pdf_page(page):
@@ -22,12 +21,21 @@ def load_image(path):
         return ImageOps.exif_transpose(image).convert("RGB")
 
 
+def load_source_page(path, index=0):
+    path = Path(path)
+    if path.suffix.lower() == ".pdf":
+        with pymupdf.open(path) as document:
+            if document.page_count == 0:
+                raise ValueError("The PDF contains no pages.")
+            return render_pdf_page(document[index]), document.page_count
+    return load_image(path), 1
+
+
 class TranscriptionWorker(QThread):
     progress = Signal(int, str)
     status = Signal(str)
     preview_ready = Signal(object)
-    pages_ready = Signal(object)
-    completed = Signal(object, object, str)
+    completed = Signal(object, str)
     failed = Signal(str)
 
     def __init__(self, input_path, output_path, template_path=None):
@@ -36,103 +44,43 @@ class TranscriptionWorker(QThread):
         self.output_path = Path(output_path)
         self.template_path = template_path
 
-    def load_pages(self):
-        suffix = self.input_path.suffix.lower()
-        if suffix == ".pdf":
-            with pymupdf.open(self.input_path) as document:
-                return [render_pdf_page(page) for page in document]
-        return [load_image(self.input_path)]
-
     def run(self):
         try:
             self.progress.emit(5, "Loading form")
-            pages = self.load_pages()
-
-            if not pages:
-                raise ValueError("No pages found in document.")
-
-            first_page = pages[0]
+            first_page, page_count = load_source_page(self.input_path)
             self.preview_ready.emit(first_page)
-            self.pages_ready.emit(pages)
-
-            self.progress.emit(15, "Connecting to Vision API")
-            self.status.emit("Analyzing document layout and handwriting via API...")
-
+            self.status.emit("Connecting to the Vision API")
             recognizer = CloudFormRecognizer()
 
-            self.progress.emit(40, "Extracting data (this may take a few seconds)...")
-            extracted_data = recognizer.process_document(first_page)
+            def extractions():
+                for index in range(page_count):
+                    self.progress.emit(15 + 70 * index // page_count,
+                                       f"Transcribing page {index + 1} of {page_count}...")
+                    try:
+                        image = first_page
+                        if index:
+                            image, actual_count = load_source_page(self.input_path, index)
+                            if actual_count != page_count:
+                                raise ValueError("The PDF changed during transcription. Select it again and retry.")
+                        yield recognizer.process_document(image)
+                    except Exception as error:
+                        raise RuntimeError(f"Page {index + 1} of {page_count}: {error}") from error
 
-            self.progress.emit(85, "Mapping results to Excel format")
-
-            all_results = []
-            all_review_items = []
-
-            header_keys = [
-                "building_name",
-                "completed_by",
-                "date",
-                "building_escort",
-                "co2_meter_number",
-            ]
-
-            for key in header_keys:
-                all_results.append({
-                    "page": 1,
-                    "field": key,
-                    "row": None,
-                    "text": extracted_data.get(key, ""),
-                    "confidence": 0.99,
-                })
-
-            for row_idx, row_dict in enumerate(extracted_data.get("table_data", [])):
-                for field, text in row_dict.items():
-                    if text and str(text).strip():
-                        all_results.append({
-                            "page": 1,
-                            "field": field,
-                            "row": row_idx,
-                            "text": str(text),
-                            "confidence": 0.99,
-                        })
-
-            self.progress.emit(92, "Creating Excel workbook")
-            build_workbook(
-                all_results,
-                self.output_path,
-                template_path=self.template_path,
-                extracted_data=extracted_data,
-            )
-
-            self.progress.emit(96, "Saving transcription data")
-            json_path = self.output_path.with_suffix(".json")
-            json_output = {
-                "structured_api_data": extracted_data,
-                "excel_mapped_results": all_results,
-            }
-
-            json_path.write_text(json.dumps(json_output, indent=2), encoding="utf-8")
+            transcription = combine_pages(extractions(), self.input_path.name, page_count)
+            self.progress.emit(90, "Saving Excel and JSON")
+            try:
+                save_transcription(transcription, self.output_path, self.template_path)
+            except PermissionError:
+                self.failed.emit(
+                    f"Cannot save '{self.output_path.name}' or its JSON file.\n\n"
+                    "Close the output in Microsoft Excel and any other app, check the folder "
+                    "allows writing, and retry."
+                )
+                return
 
             self.progress.emit(100, "Complete")
             self.status.emit("Transcription complete")
-            self.completed.emit(all_results, all_review_items, str(self.output_path))
-
-        except PermissionError:
-            self.failed.emit(
-                f"Cannot save the Excel file because it is currently open.\n\n"
-                f"Please close '{self.output_path.name}' in Microsoft Excel and try again."
-            )
+            self.completed.emit(transcription, str(self.output_path))
         except Exception as error:
-            full_error = traceback.format_exc()
-            print("\n" + "=" * 70)
-            print("TRANSCRIPTION ERROR")
-            print("=" * 70)
-            print(full_error)
-            print("=" * 70 + "\n")
-
-            if not str(error).strip():
-                error_message = f"{type(error).__name__}: {repr(error)}"
-            else:
-                error_message = str(error)
-
-            self.failed.emit(f"{error_message}\n\nFull traceback:\n{full_error}")
+            message = str(error).strip() or type(error).__name__
+            self.failed.emit(f"{message}\n\nFull traceback:\n{traceback.format_exc()}")
