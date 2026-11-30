@@ -158,6 +158,66 @@ class ExportTests(unittest.TestCase):
                 book.close()
 
 
+class SettingsMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = gui.QApplication.instance() or gui.QApplication([])
+        cls.app.setStyle("Fusion")
+
+    def test_dark_mode_is_independent_of_the_api_key_and_survives_reopen(self):
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "settings.ini")
+            settings_type = gui.QSettings
+            settings = settings_type(path, settings_type.IniFormat)
+            settings.setValue("api_key", "synthetic-test-key")
+            settings.sync()
+
+            def settings_for_app(organization, application):
+                self.assertEqual((organization, application), ("Transcribbl", "Transcribbl"))
+                return settings_type(path, settings_type.IniFormat)
+
+            with patch.object(gui, "QSettings", side_effect=settings_for_app):
+                window = gui.Window()
+                menu = window.settings_btn.menu()
+                self.assertFalse(window.dark_mode_action.isChecked())
+                self.assertEqual(menu.actions()[0].text(), "API Key…")
+                self.assertEqual(window.styleSheet(), gui.STYLE)
+                opened_keys = []
+
+                def inspect_key_dialog(dialog):
+                    title = dialog.findChild(gui.QLabel, "dialogTitle")
+                    opened_keys.append((title.text(), dialog.key_input.accessibleName(), dialog.key_input.text()))
+
+                with patch.object(gui.SettingsDialog, "exec", new=inspect_key_dialog):
+                    menu.actions()[0].trigger()
+                self.assertEqual(opened_keys, [("API key", "API key", "synthetic-test-key")])
+
+                document = make_form([{}])
+                window.load_jobs([gui.FormJob("Visit.json", None, Path(directory) / "Visit.xlsx", document)])
+                row = window.fields.index((1, ("header", None, "co2_meter_number")))
+                reading = window.table.item(row, 3)
+                self.assertEqual(reading.background().color().name(), "#fff1d6")
+
+                window.dark_mode_action.trigger()
+                self.assertTrue(window.dark_mode)
+                self.assertEqual(reading.background().color().name(), "#4f3a23")
+                self.assertEqual(window.table.palette().color(gui.QPalette.Base).name(), "#152032")
+                window.settings.sync()
+                window.close()
+
+                reopened = gui.Window()
+                self.assertTrue(reopened.dark_mode_action.isChecked())
+                self.assertTrue(reopened.styleSheet().endswith(gui.DARK_STYLE))
+                reopened.dark_mode_action.trigger()
+                self.assertFalse(reopened.dark_mode)
+                self.assertEqual(reopened.styleSheet(), gui.STYLE)
+                reopened.settings.sync()
+                reopened.close()
+            settings.sync()
+            self.assertFalse(settings.value("dark_mode", type=bool))
+            self.assertEqual(settings.value("api_key"), "synthetic-test-key")
+
+
 class WindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

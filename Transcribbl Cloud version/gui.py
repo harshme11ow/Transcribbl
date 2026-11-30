@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, QSettings, QSignalBlocker, Qt, QTimer, QUrl
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -138,6 +138,58 @@ QComboBox:disabled { background: #edf1f6; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 18px; border: none; }
 QPushButton[compact="true"] { min-height: 18px; padding: 3px 8px; }
 QScrollArea#previewScroll { background: #eef2f8; border: none; }
+QMenu { background: #ffffff; border: 1px solid #c8d4e4; border-radius: 8px; padding: 4px; }
+QMenu::item { padding: 6px 22px 6px 26px; border-radius: 4px; }
+QMenu::item:selected { background: #e8efff; color: #163764; }
+QMenu::item:disabled { color: #63738a; }
+QMenu::separator { height: 1px; background: #dce4ef; margin: 4px 6px; }
+"""
+
+# Keep the light stylesheet's spacing and sizing when switching the workspace colors.
+DARK_STYLE = """
+QMainWindow, QWidget#shell { background: #101722; }
+QWidget { color: #e6edf7; }
+QFrame#masthead, QFrame#card { background: #192436; border-color: #314158; }
+QFrame#rule { background: #314158; }
+QFrame#previewWell { background: #111b2a; border-color: #314158; }
+QScrollArea#previewScroll, QScrollArea#previewScroll > QWidget { background: #111b2a; }
+QLabel#brand, QLabel#fileName, QLabel#sectionTitle, QLabel#emptyTitle { color: #f0f5ff; }
+QLabel#muted, QLabel#outputStatus, QLabel#percentage, QLabel#status { color: #b1bed2; }
+QLabel#status[tone="active"] { color: #a0c1ff; }
+QLabel#status[tone="success"] { color: #83dbb0; }
+QLabel#status[tone="error"] { color: #ffadb6; }
+
+QPushButton#primary { background: #2b62d8; }
+QPushButton#primary:hover { background: #2d5cc5; }
+QPushButton#primary:pressed { background: #2048a5; }
+QPushButton#primary:focus, QPushButton#secondary:focus, QPushButton#outputButton:focus,
+QComboBox:focus, QTableWidget QLineEdit:focus { border-color: #a0c1ff; }
+QPushButton#secondary, QComboBox { background: #223149; color: #e6edf7; border-color: #455a77; }
+QPushButton#secondary:hover { background: #2b3e5a; border-color: #7189ad; }
+QPushButton#secondary:pressed { background: #334b6e; }
+QPushButton#outputButton { background: #263c63; color: #c5d9ff; border-color: #4b6797; }
+QPushButton#outputButton:hover { background: #314e80; }
+QPushButton#outputButton:pressed { background: #3a5b93; }
+QPushButton#primary:disabled, QPushButton#secondary:disabled, QPushButton#outputButton:disabled,
+QComboBox:disabled { background: #1a2434; color: #899ab2; border-color: #36455c; }
+
+QProgressBar, QSplitter::handle:horizontal { background: #314158; }
+QProgressBar::chunk { background: #78a6ff; }
+QProgressBar[complete="true"]::chunk { background: #5fba92; }
+QSplitter::handle:horizontal:hover { background: #7189ad; }
+QTableWidget {
+    background: #152032; alternate-background-color: #1c2a3e; border-color: #314158;
+    selection-background-color: #365481; selection-color: #f0f5ff;
+}
+QTableWidget QLineEdit { background: #223149; color: #e6edf7; border: 1px solid #7189ad; }
+QTableWidget QScrollBar:vertical { background: #152032; }
+QTableWidget QScrollBar::handle:vertical { background: #566e8d; }
+QTableWidget QScrollBar::handle:vertical:hover { background: #7189ad; }
+QHeaderView, QHeaderView::section { background: #223149; color: #c5d1e4; border-bottom-color: #314158; }
+QMenu, QComboBox QAbstractItemView { background: #223149; color: #e6edf7; border-color: #455a77; }
+QMenu::item:selected, QComboBox QAbstractItemView::item:selected { background: #365481; color: #f0f5ff; }
+QMenu::item:disabled { color: #899ab2; }
+QMenu::separator { background: #455a77; }
 """
 
 
@@ -299,7 +351,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(12)
 
-        heading = QLabel("Gemini API key")
+        heading = QLabel("API key")
         heading.setObjectName("dialogTitle")
         layout.addWidget(heading)
 
@@ -310,7 +362,7 @@ class SettingsDialog(QDialog):
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.Password)
         self.key_input.setPlaceholderText("Paste your API key")
-        self.key_input.setAccessibleName("Gemini API key")
+        self.key_input.setAccessibleName("API key")
 
         saved_key = self.settings.value("api_key", "")
         if saved_key:
@@ -356,7 +408,8 @@ class Window(QMainWindow):
         self.setWindowTitle("Transcribbl")
         self.resize(1240, 800)
         self.setMinimumSize(760, 510)
-        self.setStyleSheet(STYLE)
+        self.settings = QSettings("Transcribbl", "Transcribbl")
+        self.dark_mode = bool(self.settings.value("dark_mode", False, type=bool))
 
         self.jobs = []
         self.pending = deque()
@@ -384,11 +437,11 @@ class Window(QMainWindow):
         body.addWidget(self.build_workspace(), 1)
         body.addLayout(self.build_footer())
         root.addLayout(body, 1)
+        self.apply_theme()
         self.pick.setFocus()
         self.update_actions()
 
-        settings = QSettings("Transcribbl", "Transcribbl")
-        if not settings.value("api_key", ""):
+        if not self.settings.value("api_key", ""):
             QTimer.singleShot(400, self.open_settings)
 
     def build_header(self):
@@ -423,7 +476,14 @@ class Window(QMainWindow):
 
         self.settings_btn = QPushButton("Settings")
         self.settings_btn.setObjectName("secondary")
-        self.settings_btn.clicked.connect(self.open_settings)
+        settings_menu = QMenu(self.settings_btn)
+        settings_menu.addAction("API Key…", self.open_settings)
+        settings_menu.addSeparator()
+        self.dark_mode_action = settings_menu.addAction("Dark Mode")
+        self.dark_mode_action.setCheckable(True)
+        self.dark_mode_action.setChecked(self.dark_mode)
+        self.dark_mode_action.toggled.connect(self.set_dark_mode)
+        self.settings_btn.setMenu(settings_menu)
         layout.addWidget(self.settings_btn)
         return header
 
@@ -436,9 +496,8 @@ class Window(QMainWindow):
 
         file_row = QHBoxLayout()
         file_row.setSpacing(10)
-        icon = QLabel()
-        icon.setPixmap(document_mark(40, "#2359d1", "#ecf2ff"))
-        file_row.addWidget(icon)
+        self.file_icon = QLabel()
+        file_row.addWidget(self.file_icon)
 
         file_info = QVBoxLayout()
         file_info.setSpacing(2)
@@ -595,9 +654,8 @@ class Window(QMainWindow):
         placeholder_layout.setContentsMargins(0, 0, 0, 0)
         placeholder_layout.setSpacing(10)
         placeholder_layout.addStretch()
-        icon = QLabel()
-        icon.setPixmap(document_mark(52, "#4c6b99", "#dfe8f6"))
-        placeholder_layout.addWidget(icon, 0, Qt.AlignHCenter)
+        self.preview_icon = QLabel()
+        placeholder_layout.addWidget(self.preview_icon, 0, Qt.AlignHCenter)
         self.preview_empty = QLabel("Choose a file to preview the form")
         self.preview_empty.setObjectName("muted")
         self.preview_empty.setAlignment(Qt.AlignCenter)
@@ -659,6 +717,37 @@ class Window(QMainWindow):
     def open_settings(self):
         dialog = SettingsDialog(self)
         dialog.exec()
+
+    def set_dark_mode(self, enabled):
+        self.dark_mode = enabled
+        self.settings.setValue("dark_mode", enabled)
+        self.apply_theme()
+
+    def apply_theme(self):
+        palette = QApplication.palette()
+        if self.dark_mode:
+            for role, color in (
+                (QPalette.Window, "#192436"),
+                (QPalette.WindowText, "#e6edf7"),
+                (QPalette.Base, "#152032"),
+                (QPalette.AlternateBase, "#1c2a3e"),
+                (QPalette.Text, "#e6edf7"),
+                (QPalette.Button, "#223149"),
+                (QPalette.ButtonText, "#e6edf7"),
+                (QPalette.Highlight, "#365481"),
+                (QPalette.HighlightedText, "#f0f5ff"),
+                (QPalette.PlaceholderText, "#a4b3c9"),
+                (QPalette.ToolTipBase, "#223149"),
+                (QPalette.ToolTipText, "#e6edf7"),
+            ):
+                palette.setColor(role, QColor(color))
+        self.setPalette(palette)
+        self.setStyleSheet(STYLE + (DARK_STYLE if self.dark_mode else ""))
+        file_colors = ("#a0c1ff", "#293f63") if self.dark_mode else ("#2359d1", "#ecf2ff")
+        preview_colors = ("#a0c1ff", "#223149") if self.dark_mode else ("#4c6b99", "#dfe8f6")
+        self.file_icon.setPixmap(document_mark(40, *file_colors))
+        self.preview_icon.setPixmap(document_mark(52, *preview_colors))
+        self.update_validation()
 
     @property
     def job(self):
@@ -779,7 +868,7 @@ class Window(QMainWindow):
         if not configured_api_key():
             QMessageBox.warning(
                 self, "API Key Missing",
-                "Configure your Google Gemini API key in Settings before transcribing.",
+                "Configure your API key in Settings before transcribing.",
             )
             self.open_settings()
             return
@@ -1064,11 +1153,12 @@ class Window(QMainWindow):
         document = job.document if job and self.running_index is None else None
         self.issues = validation_issues(document) if document else []
         by_field = dict(self.issues)
+        warning_fill = QBrush(QColor("#4f3a23" if self.dark_mode else "#fff1d6"))
         with QSignalBlocker(self.table):
             for row, (_, reference) in enumerate(self.fields):
                 item = self.table.item(row, 3)
                 issue = by_field.get(reference)
-                item.setBackground(QBrush(QColor("#fff1d6")) if issue else QBrush())
+                item.setBackground(warning_fill if issue else QBrush())
                 item.setToolTip(f"{item.text()}\n\n{issue}".lstrip() if issue else item.text())
         total = len(self.issues)
         self.validate_action.setText(f"Validate Readings ({total})…" if total else "Validate Readings…")

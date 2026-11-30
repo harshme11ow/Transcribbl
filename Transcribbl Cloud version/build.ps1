@@ -32,6 +32,9 @@ try {
     & $Python -m PyInstaller --noconfirm transcribbl.spec
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)." }
 
+    & $Python make_installer_images.py
+    if ($LASTEXITCODE -ne 0) { throw "Could not generate installer artwork (exit $LASTEXITCODE)." }
+
     & $InnoCompiler /Qp (Join-Path $PSScriptRoot 'installer.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit $LASTEXITCODE)." }
 

@@ -29,6 +29,7 @@ The active desktop application lives in `Transcribbl Cloud version/`.
 | `reading_tools.py` | Deterministic validation notices and an optional occupied-floor readings workbook for preparing Arc submissions. |
 | `requirements.txt` | Python dependencies for the cloud desktop application. |
 | `app_icon.ico` | Multi-resolution icon for the window, Windows executable, and installer. |
+| `make_installer_images.py` | Generates the setup wizard artwork from `app_icon.ico` during the installer build. |
 | `build.ps1`, `transcribbl.spec`, `installer.iss` | Build the Windows app bundle and compile the per-user installer. |
 
 ---
@@ -64,7 +65,7 @@ python gui.py
 
 1. **Startup (`gui.py`):**
    - Starts the PySide6 event loop in `gui.py` using the Fusion style.
-   - Checks `QSettings("Transcribbl", "Transcribbl")` for `"api_key"`. If empty, schedules `SettingsDialog` after 400 ms so the main window renders first. The developer key fallback is checked when transcription starts.
+   - Reads the saved appearance from `QSettings("Transcribbl", "Transcribbl")`. If `"api_key"` is empty, schedules `SettingsDialog` after 400 ms so the main window renders first. The developer key fallback is checked when transcription starts.
 2. **File Selection (`Window.select()`):**
    - Accepts `*.pdf`, `*.png`, `*.jpg`, `*.jpeg`, `*.tif`, `*.tiff`.
    - Accepts a single form or a batch. Replacing the workspace asks about unsaved corrections. Files already written remain on disk.
@@ -102,8 +103,9 @@ python gui.py
 - **NEVER** hardcode or commit API keys. Coworkers receive and paste the key manually once via the Settings dialog (which includes a "Show API key" checkbox).
 
 ### 5.2 GUI Styling & Windows Dark Mode Contrast
+- The **Settings** dropdown contains **API Key** and a checkable **Dark Mode** action. Save appearance as the boolean `dark_mode` in per-user `QSettings`. Light mode is the default.
 - The light workspace sets a default dark text color. Windows dark mode can supply a dark system background for dialogs, so preserve explicit dark backgrounds and light text in `STYLE` for `QDialog` and `QMessageBox`. Check labels, checkboxes, text fields, and buttons.
-- Keep visible keyboard focus and readable control states at normal and high DPI.
+- Keep visible keyboard focus, menu text, and validation highlights readable in both themes at normal and high DPI.
 
 ### 5.3 No Legacy Local-OCR UI Elements
 - This app was migrated from local OCR to Cloud VLM structured extraction.
@@ -196,7 +198,7 @@ python -m pip install -r requirements.txt pyinstaller certifi
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Use `-InnoCompiler` to supply the full path to `ISCC.exe` if it is installed outside the default locations. Distribute `installer_output\Transcribbl_Setup_v1.0.exe`. Keep the Gemini key separate from the installer and configure it in the app's Settings on each computer.
+Use `-InnoCompiler` to supply the full path to `ISCC.exe` if it is installed outside the default locations. Distribute `installer_output\Transcribbl_Setup_v1.0.exe`. Keep the API key separate from the installer and configure it in the app's Settings on each computer.
 
 ### Release requirements
 
